@@ -41,6 +41,10 @@ class LocalPhonePlanner(
                 }
             }
         }
+        nextLiveStep(input)?.let { stepAction ->
+            lastMetrics = PhoneRequestMetrics(networkMs = 0, responseHeadersMs = 0, estimatedInputTokens = 0, toolCount = COMPACT_ACTIONS.size)
+            return stepAction
+        }
         val started = System.nanoTime()
         val hasImage = useVision && input.screen.screenshotPath.isNotBlank()
         val prompt = buildPrompt(input, includeImageMarker = hasImage, knowledge = knowledge, emptyThinkSuffix = emptyThinkSuffix)
@@ -218,15 +222,165 @@ class LocalPhonePlanner(
 
         private fun isSelfApp(name: String) = name.contains(SELF_APP_LABEL, ignoreCase = true)
 
+        private fun isSearchField(node: ScreenNode): Boolean =
+            Regex("search|搜索|查找", RegexOption.IGNORE_CASE).containsMatchIn("${node.hint} ${node.description} ${node.resourceId}")
+
+        private fun findChatMessageInput(screen: ScreenSnapshot): ScreenNode? =
+            screen.nodes.firstOrNull {
+                it.editable && (it.resourceId.endsWith(":id/input") || (it.region != "top" && !isSearchField(it)))
+            }
+
+        private fun isOwnQqHeaderNode(node: ScreenNode): Boolean {
+            val rid = node.resourceId
+            return rid.endsWith(":id/w_i") || rid.endsWith(":id/3cr") || rid.endsWith(":id/ba1") || rid.endsWith(":id/wfk")
+        }
+
+        private fun wasDispatchedOnCurrentScreen(
+            steps: List<PhoneStep>,
+            screen: ScreenSnapshot,
+            type: PhoneActionType,
+            nodeId: String = "",
+        ): Boolean = steps.any {
+            it.dispatched &&
+                it.action.type == type &&
+                (nodeId.isBlank() || it.action.nodeId == nodeId) &&
+                it.action.snapshotId == screen.id
+        }
+
+        /**
+         * Reactive step-by-step check on the LIVE screen snapshot (`input.screen`).
+         * Handles empty loading/app-locked screens safely and executes unambiguous single steps
+         * for prepared messaging tasks without letting a small model open the wrong app or type into a group chat.
+         * Falls back to `null` (delegating to MiniCPM-V) whenever search, scrolling, or disambiguation is needed.
+         */
+        internal fun nextLiveStep(input: PlannerInput): PhoneAction? {
+            val screen = input.screen
+            val allowedKeys = input.allowedApps.keys
+            fun valid(action: PhoneAction): PhoneAction? =
+                if (allowedKeys.isEmpty() || PhonePolicy.validate(action, screen, allowedKeys, input.messageRequest, input.steps) == null) action else null
+
+            // Guard against external apps on splash screen or app-lock (nodes == 0)
+            if (screen.nodes.isEmpty() &&
+                screen.packageName.isNotBlank() &&
+                screen.packageName != "dev.ondevice.gemma.app" &&
+                !screen.notice.contains("Agent 控制页") &&
+                !screen.notice.contains("未获授权")
+            ) {
+                val recentWaits = input.steps.takeLast(2).count { it.action.type == PhoneActionType.WAIT }
+                return if (recentWaits < 2) {
+                    PhoneAction(screen.id, PhoneActionType.WAIT, reason = "等待当前应用页面加载")
+                } else {
+                    PhoneAction(screen.id, PhoneActionType.ASK_USER, reason = "当前应用界面无法读取（可能处于应用锁、登录页或加载缓慢），请先手动解锁并进入应用界面后继续")
+                }
+            }
+
+            val req = input.messageRequest ?: return null
+            if (MessagePolicy.sendAttempted(input.steps)) {
+                if (MessagePolicy.completed(screen, req, input.steps)) {
+                    return valid(PhoneAction(screen.id, PhoneActionType.FINISH, reason = "已在聊天页核对新增消息", evidence = req.body))
+                }
+                return null
+            }
+
+            // Step 1: Not yet in the target messaging app -> open it directly
+            if (req.packageName in input.allowedApps && screen.packageName != req.packageName) {
+                val openAttempts = input.steps.count { it.dispatched && it.action.type == PhoneActionType.OPEN_APP && it.action.packageName == req.packageName }
+                if (openAttempts < 2) {
+                    return valid(PhoneAction(screen.id, PhoneActionType.OPEN_APP, reason = "打开目标消息应用", packageName = req.packageName))
+                }
+                return null
+            }
+
+            if (screen.packageName != req.packageName) return null
+
+            val headerNode = screen.nodes.firstOrNull { MessagePolicy.recipientMatches(it, req) }
+            val chatInput = findChatMessageInput(screen)
+
+            // Step 2: Inside the target recipient's chat -> type body -> send / finish draft
+            if (headerNode != null && chatInput != null) {
+                if (chatInput.text != req.body) {
+                    if (!wasDispatchedOnCurrentScreen(input.steps, screen, PhoneActionType.TYPE, chatInput.id)) {
+                        return valid(
+                            PhoneAction(
+                                snapshotId = screen.id,
+                                type = PhoneActionType.TYPE,
+                                reason = "在聊天输入框填写消息正文",
+                                nodeId = chatInput.id,
+                                text = req.body,
+                            ),
+                        )
+                    }
+                    return null
+                }
+                if (req.draftOnly) {
+                    return valid(PhoneAction(screen.id, PhoneActionType.FINISH, reason = "已在聊天框准备好消息草稿", evidence = req.body))
+                }
+                val sendBtn = screen.nodes.firstOrNull { it.clickable && !it.editable && MessagePolicy.isSendControl(it, screen) }
+                if (sendBtn != null) {
+                    return valid(
+                        PhoneAction(
+                            snapshotId = screen.id,
+                            type = PhoneActionType.SEND_MESSAGE,
+                            reason = "核对收件人与正文后发送消息",
+                            nodeId = sendBtn.id,
+                            recipientNodeId = headerNode.id,
+                            inputNodeId = chatInput.id,
+                        ),
+                    )
+                }
+                return null
+            }
+
+            // Step 3: Inside a DIFFERENT chat room (e.g. QQ resumed into last group chat) -> back out to conversation list
+            if (chatInput != null && headerNode == null) {
+                val backBtn = screen.nodes.firstOrNull {
+                    it.clickable && it.contextHeader && (it.description.contains("返回") || it.text.contains("返回") || it.resourceId.endsWith("ivTitleBtnLeft"))
+                }
+                if (backBtn != null) {
+                    valid(PhoneAction(screen.id, PhoneActionType.TAP, reason = "当前不在目标联系人会话，返回消息列表", nodeId = backBtn.id))?.let { return it }
+                }
+                return valid(PhoneAction(screen.id, PhoneActionType.BACK, reason = "当前不在目标联系人会话，返回消息列表"))
+            }
+
+            // Step 4: On conversation list / search results -> tap contact row ONLY when unambiguously unique
+            val navTabs = setOf("消息", "联系人", "动态", "通讯录", "发现", "我")
+            val matchingRowIds = screen.nodes.filter { n ->
+                !isOwnQqHeaderNode(n) &&
+                    !n.editable &&
+                    n.text.trim() !in navTabs &&
+                    (n.clickable || n.clickTargetId.isNotBlank()) &&
+                    (
+                        (n.resourceId.endsWith(":id/aua") && (
+                            n.description.startsWith("${req.recipient},", ignoreCase = true) ||
+                                n.description.startsWith("${req.recipient}，", ignoreCase = true)
+                            )) ||
+                            (!n.contextHeader && n.text.trim().equals(req.recipient.trim(), ignoreCase = true))
+                        )
+            }.map { resolveClickableNodeId(it.id, screen) }
+                .filter { id -> id.isNotBlank() && valid(PhoneAction(screen.id, PhoneActionType.TAP, reason = "进入会话", nodeId = id)) != null }
+                .distinct()
+
+            if (matchingRowIds.size == 1) {
+                val rowId = matchingRowIds.single()
+                val alreadyTappedSameRow = input.steps.lastOrNull()?.let {
+                    it.dispatched && it.action.type == PhoneActionType.TAP && it.action.nodeId == rowId
+                } == true
+                if (!alreadyTappedSameRow) {
+                    return valid(PhoneAction(screen.id, PhoneActionType.TAP, reason = "点击进入 ${req.recipient} 的聊天会话", nodeId = rowId))
+                }
+            }
+            return null
+        }
+
         /** Repairs common small-model omissions and converts policy errors into recoverable PhonePlanningExceptions. */
         internal fun guardAction(action: PhoneAction, input: PlannerInput): PhoneAction {
             val goal = effectiveGoal(input)
             var repaired = when (action.type) {
                 PhoneActionType.OPEN_APP -> {
-                    val resolvedPkg = if (action.packageName in input.allowedApps) {
-                        action.packageName
-                    } else if (input.messageRequest != null && action.packageName.isBlank()) {
+                    val resolvedPkg = if (input.messageRequest != null && input.messageRequest.packageName in input.allowedApps) {
                         input.messageRequest.packageName
+                    } else if (action.packageName in input.allowedApps) {
+                        action.packageName
                     } else {
                         resolveAppPackage(action.packageName, "", goal, input.allowedApps)
                     }

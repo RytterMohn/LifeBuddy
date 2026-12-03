@@ -35,6 +35,9 @@ class AppKnowledgeTest {
 
     @Test fun `Chinese and English aliases find authorized apps`() {
         for (alias in listOf("微信", "WeChat", "wechat")) assertEquals(wechat, knowledge.rankedApps(alias, apps).first().first)
+        val bothMessengers = apps + ("com.tencent.mobileqq" to "QQ")
+        assertEquals("com.tencent.mobileqq", knowledge.rankedApps("用QQ给Rytter发送 你好", bothMessengers).first().first)
+        assertEquals(wechat, knowledge.rankedApps("用微信给Rytter发送 你好", bothMessengers).first().first)
         for (alias in listOf("百度云", "网盘", "Baidu Netdisk")) assertEquals(netdisk, knowledge.rankedApps(alias, apps).first().first)
         assertEquals(meituan, knowledge.rankedApps("点外卖", apps).first().first)
         assertTrue(knowledge.rankedApps("微信", apps - wechat).isEmpty())

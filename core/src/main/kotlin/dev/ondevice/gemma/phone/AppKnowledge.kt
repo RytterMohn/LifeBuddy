@@ -81,9 +81,12 @@ class PhoneKnowledge(val library: AppSkillLibrary = AppSkillLibrary.bundled) {
     fun rankedApps(query: String, apps: Map<String, String>): List<Pair<String, String>> {
         val wanted = KnowledgeSearch.terms(query)
         return apps.map { (pkg, name) ->
-            val score = maxOf(KnowledgeSearch.score(query, wanted, pkg, KnowledgeSearch.terms(pkg)),
+            val directScore = maxOf(
+                KnowledgeSearch.score(query, wanted, pkg, KnowledgeSearch.terms(pkg)),
                 KnowledgeSearch.score(query, wanted, name, KnowledgeSearch.terms(name)),
-                aliases[pkg].orEmpty().maxOfOrNull { KnowledgeSearch.score(query, wanted, it, KnowledgeSearch.terms(it)) } ?: 0)
+            )
+            val aliasScore = aliases[pkg].orEmpty().maxOfOrNull { KnowledgeSearch.score(query, wanted, it, KnowledgeSearch.terms(it)) } ?: 0
+            val score = maxOf(if (directScore >= 80) directScore + 20 else directScore, aliasScore)
             Triple(pkg, name, score)
         }.filter { query.isBlank() || it.third > 0 }
             .sortedWith(compareByDescending<Triple<String, String, Int>> { it.third }.thenBy { it.first })

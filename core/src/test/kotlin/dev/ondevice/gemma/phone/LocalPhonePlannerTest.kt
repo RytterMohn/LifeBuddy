@@ -211,40 +211,21 @@ class LocalPhonePlannerTest {
             ),
         )
 
-        // Reject tapping own top-left QQ profile bar (n64 -> n63)
+        // Reject tapping own top-left QQ profile bar (n64 -> n63), and force OPEN_APP to stay on messageRequest.packageName
+        val bothApps = apps + ("com.tencent.mm" to "微信")
+        val reqLower = MessageRequest("qq", "com.tencent.mobileqq", "rytter", "你好", false)
         val wrongSelfTap = LocalPhonePlanner.parseAction("""{"action":"TAP","nodeId":"n64","reason":"点Rytter"}""", qqMainList)
         assertFailsWith<PhonePlanningException> {
-            LocalPhonePlanner.guardAction(
-                wrongSelfTap,
-                PlannerInput("用qq给rytter发送 你好", qqMainList, apps, emptyList(), messageRequest = MessageRequest("qq", "com.tencent.mobileqq", "rytter", "你好", false)),
-            )
+            LocalPhonePlanner.guardAction(wrongSelfTap, PlannerInput("用qq给rytter发送 你好", qqMainList, bothApps, emptyList(), messageRequest = reqLower))
         }
+        val wrongWeChatOpen = LocalPhonePlanner.parseAction("""{"action":"OPEN_APP","packageName":"com.tencent.mm","reason":"打开应用"}""", controlScreen)
+        val correctedOpen = LocalPhonePlanner.guardAction(wrongWeChatOpen, PlannerInput("用QQ给Rytter发送 你好", controlScreen, bothApps, emptyList(), messageRequest = reqLower))
+        assertEquals("com.tencent.mobileqq", correctedOpen.packageName)
 
         var currentScreen = controlScreen
         var mainListObservations = 0
         val planner = LocalPhonePlanner(
-            complete = { prompt, _ ->
-                when (currentScreen.id) {
-                    "ctrl-1" -> """{"action":"OPEN_APP","app":"QQ","reason":"打开QQ"}"""
-                    "qq-group" -> {
-                        assertContains(prompt, "different chat room")
-                        """{"action":"BACK","reason":"返回消息列表"}"""
-                    }
-                    "qq-list-1" -> {
-                        assertContains(prompt, "[n4]")
-                        // Simulate background unread count ticking in another QQ group while local LLM plans!
-                        currentScreen = qqMainList.copy(
-                            id = "qq-list-ticked",
-                            fingerprint = "fp-list-2",
-                            nodes = qqMainList.nodes.map { if (it.id == "n8") it.copy(description = "群聊, ,20124条未读") else it },
-                        )
-                        """{"action":"TAP","nodeId":"n4","reason":"进入 Rytter 聊天"}"""
-                    }
-                    "qq-rytter-0" -> """{"action":"TYPE","nodeId":"n9","text":"你好","reason":"输入你好"}"""
-                    "qq-rytter-1" -> """{"action":"TAP","nodeId":"n11","reason":"点击发送"}""" // auto-upgraded to SEND_MESSAGE!
-                    else -> error("Unexpected screen ${currentScreen.id}")
-                }
-            },
+            complete = { _, _ -> error("Unambiguous QQ screens should be handled reactively without risking LLM app-switch hallucinations") },
             useVision = false,
         )
         val driver = object : PhoneDriver {
@@ -255,11 +236,15 @@ class LocalPhonePlannerTest {
             override suspend fun awaitChange() = Unit
             override suspend fun execute(action: PhoneAction, screen: ScreenSnapshot): Boolean {
                 currentScreen = when (action.type) {
-                    PhoneActionType.OPEN_APP -> qqWrongGroup
+                    PhoneActionType.OPEN_APP -> {
+                        assertEquals("com.tencent.mobileqq", action.packageName)
+                        qqWrongGroup
+                    }
                     PhoneActionType.BACK -> qqMainList
-                    PhoneActionType.TAP -> {
-                        assertEquals("n4", action.nodeId)
-                        qqRytterEmpty
+                    PhoneActionType.TAP -> when (action.nodeId) {
+                        "n1" -> qqMainList
+                        "n4" -> qqRytterEmpty
+                        else -> error("Unexpected TAP ${action.nodeId}")
                     }
                     PhoneActionType.TYPE -> qqRytterTyped
                     PhoneActionType.SEND_MESSAGE -> qqRytterSent
@@ -272,7 +257,7 @@ class LocalPhonePlannerTest {
         // Phase 1: User enters "用qq给rytter发送消息" (missing body) -> pauses immediately with ASK_USER
         val firstStates = mutableListOf<PhoneRun>()
         PhoneRunner(planner, driver, { _, _ -> true }, firstStates::add, confirmEveryAction = false)
-            .run("用qq给rytter发送消息", apps)
+            .run("用qq给rytter发送消息", bothApps)
         val pausedForBody = firstStates.last()
         assertEquals(RunStatus.PAUSED, pausedForBody.status)
         assertEquals(PhoneActionType.ASK_USER, pausedForBody.steps.single().action.type)
@@ -282,10 +267,52 @@ class LocalPhonePlannerTest {
         // Phase 2: User replies "你好" -> resumes step-by-step across real QQ screens and verifies lowercase rytter == Rytter
         val resumedStates = mutableListOf<PhoneRun>()
         PhoneRunner(planner, driver, { _, _ -> true }, resumedStates::add, confirmEveryAction = false)
-            .run("你好", apps, resume = pausedForBody)
+            .run("你好", bothApps, resume = pausedForBody)
         val finished = resumedStates.last()
         assertEquals(RunStatus.COMPLETED, finished.status)
         assertEquals(MessageOutcome.VERIFIED, finished.messageOutcome)
         assertTrue(mainListObservations >= 1)
+    }
+
+    @Test fun `background ticker rebinds safely when LLM searches non-visible contact and locked screen asks user`() = runBlocking<Unit> {
+        val apps = mapOf("com.tencent.mobileqq" to "QQ", "com.tencent.mm" to "微信")
+        val qqNoRytter = ScreenSnapshot(
+            id = "qq-search-0", packageName = "com.tencent.mobileqq", capturedAt = 1L, fingerprint = "fp-s0",
+            nodes = listOf(
+                ScreenNode("n2", description = "搜索", resourceId = "com.tencent.mobileqq:id/yxh", clickable = true, contextHeader = true, region = "top"),
+                ScreenNode("n8", description = "群聊, ,20122条未读", resourceId = "com.tencent.mobileqq:id/aua", clickable = true, region = "mid"),
+            ),
+        )
+        var current = qqNoRytter
+        var tappedSearch = false
+        val planner = LocalPhonePlanner(
+            complete = { _, _ ->
+                // Background group unread count ticks during LLM inference while n2 ("搜索") stays identical!
+                current = qqNoRytter.copy(
+                    id = "qq-search-ticked",
+                    fingerprint = "fp-s1",
+                    nodes = qqNoRytter.nodes.map { if (it.id == "n8") it.copy(description = "群聊, ,20125条未读") else it },
+                )
+                """{"action":"TAP","nodeId":"n2","reason":"点击搜索"}"""
+            },
+            useVision = false,
+        )
+        val driver = object : PhoneDriver {
+            override suspend fun observe(allowed: Set<String>) = current
+            override suspend fun awaitChange() = Unit
+            override suspend fun execute(action: PhoneAction, screen: ScreenSnapshot): Boolean {
+                if (action.type == PhoneActionType.TAP && action.nodeId == "n2") {
+                    tappedSearch = true
+                    current = ScreenSnapshot("qq-locked", "com.tencent.mm", 2L, "fp-lock", emptyList())
+                }
+                return true
+            }
+        }
+        val states = mutableListOf<PhoneRun>()
+        PhoneRunner(planner, driver, { _, _ -> true }, states::add, confirmEveryAction = false)
+            .run("用QQ给小王发送 你好", apps)
+        assertTrue(tappedSearch, "TAP on unchanged search node n2 should succeed despite background unread ticker")
+        assertEquals(RunStatus.PAUSED, states.last().status)
+        assertEquals(PhoneActionType.ASK_USER, states.last().steps.last().action.type)
     }
 }
