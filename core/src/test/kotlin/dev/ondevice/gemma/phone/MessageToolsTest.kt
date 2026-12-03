@@ -25,6 +25,8 @@ class MessageToolsTest {
     }
     @Test fun `send is bound to recipient body package and explicit mode`() {
         assertNull(check())
+        val mixedCasePage = screen.copy(nodes = screen.nodes.map { if (it.id == "who") it.copy(text = "Rytter") else it })
+        assertNull(check(page = mixedCasePage, task = request.copy(recipient = "rytter")))
         assertNotNull(check(task = request.copy(recipient = "其他人")))
         assertNotNull(check(task = request.copy(body = "另一段内容")))
         assertNotNull(check(task = request.copy(packageName = "other")))

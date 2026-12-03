@@ -17,6 +17,30 @@ class LocalPhonePlanner(
         private set
 
     override suspend fun next(input: PlannerInput): PhoneAction {
+        detectMissingMessageBody(input)?.let { ask ->
+            lastMetrics = PhoneRequestMetrics(networkMs = 0, responseHeadersMs = 0, estimatedInputTokens = 0, toolCount = COMPACT_ACTIONS.size)
+            return ask
+        }
+        if (input.messageRequest == null && !MessagePolicy.sendAttempted(input.steps)) {
+            extractMessageFields(input)?.let { hint ->
+                if (hint.packageName in input.allowedApps && hint.recipient.isNotBlank() && hint.body.isNotBlank()) {
+                    val prep = PhoneAction(
+                        snapshotId = input.screen.id,
+                        type = PhoneActionType.PREPARE_MESSAGE,
+                        reason = "整理收件人与消息原文",
+                        channel = hint.channel,
+                        packageName = hint.packageName,
+                        recipient = hint.recipient,
+                        text = hint.body,
+                        draftOnly = hint.draftOnly,
+                    )
+                    if (PhonePolicy.validate(prep, input.screen, input.allowedApps.keys, null, input.steps) == null) {
+                        lastMetrics = PhoneRequestMetrics(networkMs = 0, responseHeadersMs = 0, estimatedInputTokens = 0, toolCount = COMPACT_ACTIONS.size)
+                        return prep
+                    }
+                }
+            }
+        }
         val started = System.nanoTime()
         val hasImage = useVision && input.screen.screenshotPath.isNotBlank()
         val prompt = buildPrompt(input, includeImageMarker = hasImage, knowledge = knowledge, emptyThinkSuffix = emptyThinkSuffix)
@@ -36,26 +60,238 @@ class LocalPhonePlanner(
         const val MEDIA_MARKER = "<__media__>"
         private const val SELF_APP_LABEL = "LifeBuddy"
 
-        private val messageIntentRegex = Regex("(QQ|qq|微信|短信|消息|wechat|WeChat|sms|SMS).*(发|告诉|说|send)|(发|告诉|send).*(QQ|qq|微信|短信|消息|wechat|sms)")
+        internal data class ExtractedMessageHint(
+            val channel: String,
+            val packageName: String,
+            val recipient: String,
+            val body: String,
+            val draftOnly: Boolean,
+        )
 
-        /** Short follow-ups like "再来一次" carry no intent; resolve them against the previous turn. */
+        private val messageIntentRegex = Regex(
+            "(QQ|qq|微信|短信|消息|wechat|WeChat|sms|SMS).*(发|告诉|说|准备|send)|(发|告诉|准备|send).*(QQ|qq|微信|短信|消息|wechat|sms)|(?:给|向)\\s*[^\\s，,。：:]+\\s*(?:发|发送|说)",
+        )
+        private val missingBodyWithRecipientRegex = Regex(
+            "^(?:请|帮我|帮忙)?(?:用|打开|在|通过)?\\s*(?:QQ|qq|微信|WeChat|wechat|短信|SMS|sms)?\\s*(?:给|向|对|找)\\s*([^\\s，,。：:“\"「『]+?)\\s*(?:用|在|通过)?\\s*(?:QQ|qq|微信|WeChat|wechat|短信|SMS|sms)?\\s*(?:发|发送)(?:一?[个条封段句])?(?:QQ|qq|微信|WeChat|wechat|短信|SMS|sms)?消息$",
+        )
+        private val missingRecipientAndBodyRegex = Regex(
+            "^(?:请|帮我|帮忙)?(?:用|打开|在|通过)?\\s*(?:QQ|qq|微信|WeChat|wechat|短信|SMS|sms)\\s*(?:发|发送)(?:一?[个条封段句])?(?:QQ|qq|微信|WeChat|wechat|短信|SMS|sms)?消息$",
+        )
+        private val draftIntentRegex = Regex("草稿|不发送|不要发送|先别发|别发送|draft", RegexOption.IGNORE_CASE)
+        private val quotedBodyRegex = Regex("[“\"「『]([^”\"」』]{1,400})[”\"」』]")
+        private val recipientAndBodyRegex = Regex(
+            "(?:给|向|对)\\s*([^\\s，,。：:“\"「『]+?)\\s*(?:用|在|通过)?\\s*(?:QQ|qq|微信|WeChat|wechat|短信|SMS|sms)?\\s*(?:(?:发(?:送)?)(?:一?[个条封句]\\s*(?=\\S))?(?:消息\\s*[：:]\\s*|消息\\s+说\\s*)?|说\\s*|留言\\s*[：:]?\\s*)(.+?)(?:[，,。；;]\\s*(?:先)?(?:不要|不|别)发送.*)?$",
+        )
+        private val tellRecipientBodyRegex = Regex(
+            "(?:告诉|通知)\\s*([^\\s，,。：:“\"「『]+?)[\\s，,：:]+(.+?)(?:[，,。；;]\\s*(?:先)?(?:不要|不|别)发送.*)?$",
+        )
+        private val recipientOnlyRegex = Regex(
+            "(?:给|向|对|找|告诉|通知)\\s*([^\\s，,。：:“\"「『]+?)\\s*(?:用|在|通过|发|发送|准备|说|留言)",
+        )
+
+        /** Short follow-ups like "再来一次" carry no intent; resolve them against previousTurns and followUps. */
         internal fun effectiveGoal(input: PlannerInput): String {
             val previous = input.previousTurns.lastOrNull()?.goal?.trim().orEmpty()
             val current = input.goal.trim()
-            return if (previous.isNotBlank() && current.length <= 12 && previous != current) "$previous（用户补充：$current）" else current
+            val base = if (previous.isNotBlank() && current.length <= 12 && previous != current) "$previous（用户补充：$current）" else current
+            return if (input.followUps.isNotEmpty()) {
+                "$base（用户回复：${input.followUps.joinToString("；") { it.text.trim() }}）"
+            } else {
+                base
+            }
+        }
+
+        internal fun detectMissingMessageBody(input: PlannerInput): PhoneAction? {
+            if (input.messageRequest != null || input.followUps.isNotEmpty()) return null
+            val current = input.goal.trim()
+            if (current.length <= 12 && input.previousTurns.any { it.messageRequest != null }) return null
+            val cleaned = current.trimEnd('。', '！', '!', '？', '?', '~', '～', '.', '…', ' ')
+            missingBodyWithRecipientRegex.matchEntire(cleaned)?.let { m ->
+                val who = m.groupValues[1].trim()
+                return PhoneAction(input.screen.id, PhoneActionType.ASK_USER, reason = "请告诉我要发送给 $who 的具体消息内容")
+            }
+            if (missingRecipientAndBodyRegex.matches(cleaned)) {
+                return PhoneAction(input.screen.id, PhoneActionType.ASK_USER, reason = "请告诉我要发送给谁，以及具体的消息内容")
+            }
+            return null
+        }
+
+        internal fun resolveAppPackage(
+            rawPkgOrName: String,
+            rawChannel: String,
+            goalText: String,
+            allowedApps: Map<String, String>,
+        ): String {
+            val trimmed = rawPkgOrName.trim()
+            if (trimmed.isNotBlank() && trimmed in allowedApps && !isSelfApp(allowedApps[trimmed].orEmpty())) {
+                return trimmed
+            }
+            if (trimmed.isNotBlank()) {
+                allowedApps.entries.firstOrNull { (pkg, label) ->
+                    !isSelfApp(label) && (pkg.equals(trimmed, ignoreCase = true) || label.equals(trimmed, ignoreCase = true))
+                }?.let { return it.key }
+            }
+            val combined = "$trimmed $rawChannel $goalText"
+            val wantsQq = rawChannel.equals("qq", ignoreCase = true) ||
+                trimmed.equals("qq", ignoreCase = true) ||
+                Regex("(?i)(?:^|[^a-z0-9])qq(?:$|[^a-z0-9])").containsMatchIn(goalText)
+            if (wantsQq) {
+                if ("com.tencent.mobileqq" in allowedApps) return "com.tencent.mobileqq"
+                allowedApps.entries.firstOrNull { (pkg, label) ->
+                    !isSelfApp(label) && (pkg.contains("mobileqq", ignoreCase = true) || pkg.contains("tencent.tim", ignoreCase = true) || label.equals("QQ", ignoreCase = true))
+                }?.let { return it.key }
+                if (allowedApps.isEmpty()) return "com.tencent.mobileqq"
+            }
+            val wantsWeChat = rawChannel.equals("wechat", ignoreCase = true) ||
+                combined.contains("微信") ||
+                combined.contains("wechat", ignoreCase = true)
+            if (wantsWeChat) {
+                if ("com.tencent.mm" in allowedApps) return "com.tencent.mm"
+                allowedApps.entries.firstOrNull { (pkg, label) ->
+                    !isSelfApp(label) && (pkg.contains("tencent.mm", ignoreCase = true) || label.contains("微信") || label.equals("WeChat", ignoreCase = true))
+                }?.let { return it.key }
+                if (allowedApps.isEmpty()) return "com.tencent.mm"
+            }
+            val wantsSms = rawChannel.equals("sms", ignoreCase = true) ||
+                combined.contains("短信") ||
+                Regex("(?i)(?:^|[^a-z0-9])sms(?:$|[^a-z0-9])").containsMatchIn(combined)
+            if (wantsSms) {
+                allowedApps.entries.firstOrNull { (pkg, label) ->
+                    !isSelfApp(label) && (pkg.contains("mms", ignoreCase = true) || pkg.contains("messaging", ignoreCase = true) || label.contains("短信") || label.equals("信息"))
+                }?.let { return it.key }
+            }
+            return trimmed
+        }
+
+        internal fun extractMessageFields(input: PlannerInput): ExtractedMessageHint? {
+            val current = input.goal.trim()
+            if (current.length <= 12) {
+                input.previousTurns.lastOrNull { it.messageRequest != null }?.messageRequest?.let { prev ->
+                    return ExtractedMessageHint(prev.channel, prev.packageName, prev.recipient, prev.body, prev.draftOnly)
+                }
+            }
+            val fullText = effectiveGoal(input)
+            if (!messageIntentRegex.containsMatchIn(fullText)) return null
+            val pkg = resolveAppPackage("", "", fullText, input.allowedApps)
+            val channel = when {
+                pkg == "com.tencent.mobileqq" -> "qq"
+                pkg == "com.tencent.mm" -> "wechat"
+                pkg.contains("mms", ignoreCase = true) || pkg.contains("messaging", ignoreCase = true) -> "sms"
+                else -> "app"
+            }
+            val draftOnly = draftIntentRegex.containsMatchIn(fullText)
+            val cleanedGoal = current.trimEnd('。', '！', '!', '？', '?', '~', '～', '.', '…', ' ')
+
+            // Case 1: Original goal omitted body (e.g. "用qq给rytter发送消息") and user replied via followUps
+            missingBodyWithRecipientRegex.matchEntire(cleanedGoal)?.let { m ->
+                val who = m.groupValues[1].trim()
+                val replyBody = input.followUps.lastOrNull()?.text?.trim().orEmpty()
+                    .removePrefix("内容是").removePrefix("内容：").removePrefix("发送：").removePrefix("发：").trim()
+                return ExtractedMessageHint(channel, pkg, who, replyBody, draftOnly)
+            }
+
+            // Case 2: Recipient + body present in goal
+            var recipient = ""
+            var body = ""
+            recipientAndBodyRegex.find(cleanedGoal)?.let { m ->
+                recipient = m.groupValues[1].trim()
+                body = m.groupValues[2].trim()
+            } ?: tellRecipientBodyRegex.find(cleanedGoal)?.let { m ->
+                recipient = m.groupValues[1].trim()
+                body = m.groupValues[2].trim()
+            }
+            if (recipient.isBlank()) {
+                recipient = recipientOnlyRegex.find(cleanedGoal)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            }
+            // Prefer explicit quoted text when goal says e.g. 准备一条“我会晚到十分钟”的消息
+            quotedBodyRegex.find(current)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }?.let { quoted ->
+                if (body.isBlank() || body.contains("的消息") || body.startsWith("一条") || body.startsWith("一个")) {
+                    body = quoted
+                }
+            }
+            body = body.trim().removeSurrounding("“", "”").removeSurrounding("\"", "\"").removeSurrounding("「", "」")
+            if (body in setOf("消息", "个消息", "条消息", "一条消息", "QQ消息", "qq消息", "微信消息", "短信")) {
+                body = input.followUps.lastOrNull()?.text?.trim().orEmpty()
+            }
+            return ExtractedMessageHint(channel, pkg, recipient, body, draftOnly)
         }
 
         private fun isSelfApp(name: String) = name.contains(SELF_APP_LABEL, ignoreCase = true)
 
-        /** Small models sometimes "open" the assistant itself; reject that unless the user asked for the practice page. */
+        /** Repairs common small-model omissions and converts policy errors into recoverable PhonePlanningExceptions. */
         internal fun guardAction(action: PhoneAction, input: PlannerInput): PhoneAction {
-            if (action.type == PhoneActionType.OPEN_APP) {
-                val name = input.allowedApps[action.packageName].orEmpty()
-                if (isSelfApp(name) && !effectiveGoal(input).contains("练习")) {
-                    throw PhonePlanningException("不要打开 LifeBuddy 自身，请从 AllowedApps 选择完成目标所需的应用（例如 QQ=com.tencent.mobileqq）")
+            val goal = effectiveGoal(input)
+            var repaired = when (action.type) {
+                PhoneActionType.OPEN_APP -> {
+                    val resolvedPkg = if (action.packageName in input.allowedApps) {
+                        action.packageName
+                    } else if (input.messageRequest != null && action.packageName.isBlank()) {
+                        input.messageRequest.packageName
+                    } else {
+                        resolveAppPackage(action.packageName, "", goal, input.allowedApps)
+                    }
+                    val name = input.allowedApps[resolvedPkg].orEmpty()
+                    if ((resolvedPkg == "dev.ondevice.gemma.app" || isSelfApp(name)) && !goal.contains("练习")) {
+                        throw PhonePlanningException("不要打开 LifeBuddy 自身，请从 AllowedApps 选择完成目标所需的应用（例如 QQ=com.tencent.mobileqq）")
+                    }
+                    action.copy(packageName = resolvedPkg)
+                }
+                PhoneActionType.PREPARE_MESSAGE -> {
+                    val hint = extractMessageFields(input)
+                    val resolvedPkg = resolveAppPackage(action.packageName, action.channel, goal, input.allowedApps)
+                        .ifBlank { hint?.packageName.orEmpty() }
+                    val resolvedChannel = when {
+                        resolvedPkg == "com.tencent.mobileqq" -> "qq"
+                        resolvedPkg == "com.tencent.mm" -> "wechat"
+                        action.channel in setOf("qq", "wechat", "sms", "app") && action.channel != "app" -> action.channel
+                        hint != null && hint.channel != "app" -> hint.channel
+                        action.channel in setOf("qq", "wechat", "sms", "app") -> action.channel
+                        else -> "app"
+                    }
+                    val resolvedRecipient = action.recipient.ifBlank { hint?.recipient.orEmpty() }
+                    val resolvedBody = action.text.ifBlank { hint?.body.orEmpty() }
+                    val resolvedDraft = action.draftOnly || (hint?.draftOnly == true)
+                    action.copy(
+                        channel = resolvedChannel,
+                        packageName = resolvedPkg,
+                        recipient = resolvedRecipient,
+                        text = resolvedBody,
+                        draftOnly = resolvedDraft,
+                    )
+                }
+                PhoneActionType.TAP -> {
+                    val targetNode = input.screen.nodes.find { it.id == action.nodeId }
+                    if (input.messageRequest != null && input.screen.packageName == "com.tencent.mobileqq" && targetNode != null) {
+                        val rid = targetNode.resourceId
+                        if (rid.endsWith(":id/w_i") || rid.endsWith(":id/ba1") || rid.endsWith(":id/wfk") || rid.endsWith(":id/3cr")) {
+                            throw PhonePlanningException(
+                                "节点 ${action.nodeId} 是 QQ 左上角个人头像/在线状态栏（不是联系人聊天），请点击下方会话列表中的联系人行（rid 含 id/aua）或点击“搜索”（desc=\"搜索\"）查找 ${input.messageRequest.recipient}。",
+                            )
+                        }
+                    }
+                    if (input.messageRequest != null && !input.messageRequest.draftOnly &&
+                        targetNode != null && MessagePolicy.isSendControl(targetNode, input.screen)
+                    ) {
+                        val req = input.messageRequest
+                        val recipientId = input.screen.nodes.firstOrNull { MessagePolicy.recipientMatches(it, req) }?.id.orEmpty()
+                        val inputId = input.screen.nodes.firstOrNull { it.editable && it.text == req.body }?.id.orEmpty()
+                        action.copy(
+                            type = PhoneActionType.SEND_MESSAGE,
+                            recipientNodeId = recipientId,
+                            inputNodeId = inputId,
+                        )
+                    } else {
+                        action
+                    }
+                }
+                else -> action
+            }
+            if (input.allowedApps.isNotEmpty() && repaired.type != PhoneActionType.ASK_USER) {
+                PhonePolicy.validate(repaired, input.screen, input.allowedApps.keys, input.messageRequest, input.steps)?.let { err ->
+                    throw PhonePlanningException("动作校验未通过（$err）。请根据当前 Screen 节点修正并重新输出单个 JSON 动作。")
                 }
             }
-            return action
+            return repaired
         }
 
         val COMPACT_ACTIONS = setOf(
@@ -116,10 +352,12 @@ Example output:
             }
             val screenText = ScreenDocument.promptSection(
                 input.screen,
-                inlineMaxLines = 55,
-                previewTopLines = 28,
-                previewBottomLines = 8,
+                inlineMaxLines = 110,
+                previewTopLines = 70,
+                previewBottomLines = 20,
+                includeSystemTargets = false,
             )
+            val stepHint = computeStepHint(input, goal)
             val userContent = buildString {
                 if (includeImageMarker) appendLine(MEDIA_MARKER)
                 appendLine("Goal: $goal")
@@ -128,10 +366,9 @@ Example output:
                 }
                 input.messageRequest?.let { req ->
                     appendLine("MessagePrepared: channel=${req.channel} app=${req.packageName} recipient=${req.recipient} body=${req.body} draftOnly=${req.draftOnly}")
-                } ?: run {
-                    if (messageIntentRegex.containsMatchIn(goal)) {
-                        appendLine("Hint: This goal sends a message. Your FIRST action must be PREPARE_MESSAGE with recipient and body copied from the goal.")
-                    }
+                }
+                if (stepHint.isNotBlank()) {
+                    appendLine("Hint: $stepHint")
                 }
                 if (input.followUps.isNotEmpty()) {
                     appendLine("UserFollowUp: ${input.followUps.last().text}")
@@ -154,6 +391,90 @@ Example output:
                 append(userContent)
                 append("\n<|im_end|>\n<|im_start|>assistant\n")
                 if (emptyThinkSuffix) append("<think>\n\n</think>\n\n")
+            }
+        }
+
+        private fun computeStepHint(input: PlannerInput, goal: String): String {
+            val req = input.messageRequest
+            if (req == null) {
+                if (!messageIntentRegex.containsMatchIn(goal)) return ""
+                val extracted = extractMessageFields(input)
+                if (extracted != null && extracted.recipient.isNotBlank() && extracted.body.isBlank()) {
+                    return "The user did not specify what message content to send. Output {\"action\":\"ASK_USER\",\"reason\":\"请告诉我要发送的具体消息内容\"}."
+                }
+                val pkg = extracted?.packageName?.ifBlank { "<pkg>" } ?: "<pkg>"
+                val ch = extracted?.channel ?: "app"
+                val who = extracted?.recipient?.ifBlank { "<recipient>" } ?: "<recipient>"
+                val body = extracted?.body?.ifBlank { "<body text>" } ?: "<body text>"
+                return "This goal sends a message. Your FIRST action must be PREPARE_MESSAGE: " +
+                    "{\"action\":\"PREPARE_MESSAGE\",\"channel\":\"$ch\",\"packageName\":\"$pkg\",\"recipient\":${JsonPrimitive(who)},\"body\":${JsonPrimitive(body)},\"draftOnly\":${extracted?.draftOnly == true},\"reason\":\"准备消息\"}"
+            }
+
+            val screen = input.screen
+            if (screen.packageName != req.packageName) {
+                return "Target app is not in foreground yet. Output {\"action\":\"OPEN_APP\",\"packageName\":\"${req.packageName}\",\"reason\":\"打开目标应用\"}."
+            }
+
+            val headerNode = screen.nodes.firstOrNull { MessagePolicy.recipientMatches(it, req) }
+            val chatInput = screen.nodes.firstOrNull {
+                it.editable && (it.region == "bottom" || it.resourceId.endsWith(":id/input") || !Regex("search|搜索|查找", RegexOption.IGNORE_CASE).containsMatchIn("${it.hint} ${it.description} ${it.resourceId}"))
+            }
+            val inRecipientChat = headerNode != null && chatInput != null
+
+            if (!inRecipientChat) {
+                if (chatInput != null && headerNode == null) {
+                    val backBtn = screen.nodes.firstOrNull {
+                        it.clickable && it.contextHeader && (it.description.contains("返回") || it.text.contains("返回") || it.resourceId.endsWith("ivTitleBtnLeft"))
+                    }
+                    return if (backBtn != null) {
+                        "Currently inside a different chat room (not \"${req.recipient}\"). TAP [${backBtn.id}] or output {\"action\":\"BACK\",\"reason\":\"返回消息列表\"} first."
+                    } else {
+                        "Currently inside a different chat room (not \"${req.recipient}\"). Output {\"action\":\"BACK\",\"reason\":\"返回消息列表\"} first."
+                    }
+                }
+                val conversationRow = screen.nodes.firstOrNull { n ->
+                    val isOwnQqHeader = n.resourceId.endsWith(":id/w_i") || n.resourceId.endsWith(":id/3cr") || n.resourceId.endsWith(":id/ba1") || n.resourceId.endsWith(":id/wfk")
+                    !isOwnQqHeader && !n.editable &&
+                        (n.clickable || n.clickTargetId.isNotBlank()) &&
+                        (n.resourceId.endsWith(":id/aua") || n.region != "top" || !n.contextHeader) &&
+                        (n.text.equals(req.recipient, ignoreCase = true) ||
+                            n.description.startsWith("${req.recipient},", ignoreCase = true) ||
+                            n.description.startsWith("${req.recipient} ", ignoreCase = true) ||
+                            (n.resourceId.endsWith(":id/aua") && n.description.contains(req.recipient, ignoreCase = true)))
+                }
+                if (conversationRow != null) {
+                    val clickId = resolveClickableNodeId(conversationRow.id, screen)
+                    return "Conversation row for \"${req.recipient}\" is visible at [$clickId]. Output {\"action\":\"TAP\",\"nodeId\":\"$clickId\",\"reason\":\"进入联系人聊天\"} (never tap top-left own status bar)."
+                }
+                val searchInput = screen.nodes.firstOrNull { it.editable }
+                if (searchInput != null && searchInput.text != req.recipient) {
+                    return "Search input [${searchInput.id}] is open. Output {\"action\":\"TYPE\",\"nodeId\":\"${searchInput.id}\",\"text\":${JsonPrimitive(req.recipient)},\"reason\":\"搜索联系人\"}."
+                }
+                val searchEntry = screen.nodes.firstOrNull {
+                    (it.clickable || it.clickTargetId.isNotBlank()) && (it.description == "搜索" || it.text == "搜索")
+                }
+                if (searchEntry != null) {
+                    val clickId = resolveClickableNodeId(searchEntry.id, screen)
+                    return "\"${req.recipient}\" is not yet open. Tap search [${clickId}] {\"action\":\"TAP\",\"nodeId\":\"$clickId\",\"reason\":\"点击搜索\"} or scroll the conversation list."
+                }
+                return "Navigate into the 1-on-1 chat with \"${req.recipient}\" (do NOT tap your own top-left profile header)."
+            }
+
+            if (MessagePolicy.completed(screen, req, input.steps)) {
+                return "Message is sent and verified on screen. Output {\"action\":\"FINISH\",\"evidence\":${JsonPrimitive(req.body)},\"reason\":\"已核对新增消息\"}."
+            }
+            val inputNode = requireNotNull(chatInput)
+            if (inputNode.text != req.body) {
+                return "Inside \"${req.recipient}\" chat. Output {\"action\":\"TYPE\",\"nodeId\":\"${inputNode.id}\",\"text\":${JsonPrimitive(req.body)},\"reason\":\"输入消息正文\"}."
+            }
+            if (req.draftOnly) {
+                return "Draft matches body in [${inputNode.id}]. Output {\"action\":\"FINISH\",\"evidence\":${JsonPrimitive(req.body)},\"reason\":\"草稿已准备\"}."
+            }
+            val sendBtn = screen.nodes.firstOrNull { it.clickable && !it.editable && MessagePolicy.isSendControl(it, screen) }
+            return if (sendBtn != null) {
+                "Draft is ready. Output {\"action\":\"SEND_MESSAGE\",\"nodeId\":\"${sendBtn.id}\",\"recipientNodeId\":\"${headerNode!!.id}\",\"inputNodeId\":\"${inputNode.id}\",\"reason\":\"发送消息\"}."
+            } else {
+                "Draft is entered in [${inputNode.id}]; locate the Send button and call SEND_MESSAGE."
             }
         }
 
@@ -193,10 +514,10 @@ Example output:
                     snapshotId = screen.id,
                     type = PhoneActionType.OPEN_APP,
                     reason = reason,
-                    packageName = str("packageName", "package", "app"),
+                    packageName = str("packageName", "package", "pkg", "app", "appName"),
                 )
                 "TAP", "CLICK" -> {
-                    val requestedId = str("nodeId", "node", "id")
+                    val requestedId = str("nodeId", "node", "id", "target")
                     val resolvedId = resolveClickableNodeId(requestedId, screen)
                     PhoneAction(
                         snapshotId = screen.id,
@@ -209,8 +530,8 @@ Example output:
                     snapshotId = screen.id,
                     type = PhoneActionType.TYPE,
                     reason = reason,
-                    nodeId = str("nodeId", "node", "id"),
-                    text = str("text", "value"),
+                    nodeId = str("nodeId", "node", "id", "inputNodeId"),
+                    text = str("text", "value", "body", "content"),
                 )
                 "SCROLL" -> {
                     val dir = str("direction", "dir").lowercase().let {
@@ -240,10 +561,10 @@ Example output:
                     snapshotId = screen.id,
                     type = PhoneActionType.FIND_NODES,
                     reason = reason,
-                    query = str("query", "pattern"),
+                    query = str("query", "pattern", "keyword"),
                 )
                 "PREPARE_MESSAGE" -> {
-                    val pkg = str("packageName", "package", "app")
+                    val pkg = str("packageName", "package", "pkg", "app", "appName", "platform")
                     val rawChannel = str("channel").lowercase()
                     val channel = when {
                         rawChannel in setOf("qq", "wechat", "sms", "app") -> rawChannel
@@ -253,12 +574,13 @@ Example output:
                         else -> "app"
                     }
                     val draftOnly = (obj["draftOnly"] as? JsonPrimitive)?.booleanOrNull ?: false
-                    val resolvedPkg = pkg.ifBlank {
-                        when (channel) {
-                            "qq" -> "com.tencent.mobileqq"
-                            "wechat" -> "com.tencent.mm"
-                            else -> ""
-                        }
+                    val resolvedPkg = when {
+                        pkg.equals("qq", ignoreCase = true) -> "com.tencent.mobileqq"
+                        pkg.equals("微信", ignoreCase = true) || pkg.equals("wechat", ignoreCase = true) -> "com.tencent.mm"
+                        pkg.isNotBlank() -> pkg
+                        channel == "qq" -> "com.tencent.mobileqq"
+                        channel == "wechat" -> "com.tencent.mm"
+                        else -> ""
                     }
                     PhoneAction(
                         snapshotId = screen.id,
@@ -266,8 +588,8 @@ Example output:
                         reason = reason,
                         channel = channel,
                         packageName = resolvedPkg,
-                        recipient = str("recipient", "to", "contact"),
-                        text = str("body", "text", "message"),
+                        recipient = str("recipient", "to", "contact", "receiver", "target", "user", "name", "person"),
+                        text = str("body", "text", "message", "content", "msg"),
                         draftOnly = draftOnly,
                     )
                 }
@@ -297,7 +619,7 @@ Example output:
                     snapshotId = screen.id,
                     type = PhoneActionType.FINISH,
                     reason = reason,
-                    evidence = str("evidence"),
+                    evidence = str("evidence", "proof", "result"),
                 )
                 "ASK_USER" -> PhoneAction(
                     snapshotId = screen.id,

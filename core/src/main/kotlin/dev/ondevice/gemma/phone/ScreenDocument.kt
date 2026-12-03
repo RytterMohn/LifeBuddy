@@ -84,6 +84,7 @@ object ScreenDocument {
         inlineMaxLines: Int = DEFAULT_INLINE_MAX_LINES,
         previewTopLines: Int = DEFAULT_PREVIEW_TOP_LINES,
         previewBottomLines: Int = DEFAULT_PREVIEW_BOTTOM_LINES,
+        includeSystemTargets: Boolean = true,
     ): String = buildString {
         val lines = loadLines(screen)
         val total = lines.size
@@ -95,7 +96,7 @@ object ScreenDocument {
             .append(" | file=").append(fileLabel)
         if (screen.truncated) append(" | truncated=true")
         if (screen.localTime.isNotBlank()) append("\nlocalTime=").append(screen.localTime)
-        if (screen.systemTargets.isNotEmpty()) append("\nsystemTargets=").append(Json.encodeToString(screen.systemTargets))
+        if (includeSystemTargets && screen.systemTargets.isNotEmpty()) append("\nsystemTargets=").append(Json.encodeToString(screen.systemTargets))
         if (screen.notice.isNotBlank()) append("\nnotice=").append(screen.notice)
         append('\n')
         if (total <= inlineMaxLines) {

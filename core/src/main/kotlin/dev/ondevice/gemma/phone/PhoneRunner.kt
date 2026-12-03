@@ -279,7 +279,9 @@ class PhoneRunner(
             val fresh = driver.observe(apps.keys)
             observeMs += since(freshStarted)
             run = run.copy(steps=run.steps.dropLast(1) + run.steps.last().copy(timing=timing.copy(observeMs=observeMs)))
-            if (fresh.packageName != before.packageName || fresh.fingerprint != before.fingerprint) {
+            val screenChanged = fresh.packageName != before.packageName ||
+                (fresh.fingerprint != before.fingerprint && (confirmEveryAction || !PhonePolicy.canSafelyRebind(action, before, fresh, run.messageRequest)))
+            if (screenChanged) {
                 run = run.copy(steps = run.steps.dropLast(1) + run.steps.last().copy(observation = "页面已变化；旧动作未执行"))
                 if (fresh.packageName !in apps || run.replans >= 2) {
                     update(RunStatus.PAUSED, "页面已变化且无法稳定规划；旧动作未执行，请检查页面")

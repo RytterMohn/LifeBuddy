@@ -309,6 +309,42 @@ object PhonePolicy {
     fun needsApproval(action: PhoneAction, confirmEveryAction: Boolean = true): Boolean =
         confirmEveryAction && action.type in deviceActions
 
+    /**
+     * In autonomous mode (no user approval prompt), background chat tickers (e.g. unread badge counts or
+     * online status counters in QQ/WeChat) frequently mutate unrelated nodes while on-device planning runs.
+     * Allow rebinding to the fresh snapshot ONLY when the foreground app is identical and every node bound
+     * to the action (plus its child labels) is structurally unchanged.
+     */
+    fun canSafelyRebind(
+        action: PhoneAction,
+        before: ScreenSnapshot,
+        fresh: ScreenSnapshot,
+        request: MessageRequest? = null,
+    ): Boolean {
+        if (before.packageName.isBlank() || before.packageName != fresh.packageName) return false
+        fun nodeUnchanged(id: String, includeChildren: Boolean = false): Boolean {
+            if (id.isBlank()) return false
+            val b = before.nodes.find { it.id == id } ?: return false
+            val f = fresh.nodes.find { it.id == id } ?: return false
+            if (b != f) return false
+            if (includeChildren && before.nodes.filter { it.clickTargetId == id } != fresh.nodes.filter { it.clickTargetId == id }) {
+                return false
+            }
+            return true
+        }
+        return when (action.type) {
+            PhoneActionType.OPEN_APP, PhoneActionType.BACK, PhoneActionType.WAIT -> true
+            PhoneActionType.TAP, PhoneActionType.LONG_PRESS, PhoneActionType.TYPE,
+            PhoneActionType.SUBMIT_SEARCH, PhoneActionType.SCROLL -> nodeUnchanged(action.nodeId, includeChildren = true)
+            PhoneActionType.SEND_MESSAGE -> request != null &&
+                nodeUnchanged(action.nodeId, includeChildren = true) &&
+                nodeUnchanged(action.recipientNodeId) &&
+                nodeUnchanged(action.inputNodeId) &&
+                MessagePolicy.bodyCount(before, request) == MessagePolicy.bodyCount(fresh, request)
+            else -> false
+        }
+    }
+
     fun observation(action: PhoneAction, before: ScreenSnapshot, after: ScreenSnapshot): String = when {
         action.type in SystemPhoneActions.creates -> "系统已接受创建请求；仍须核对时钟页面，不自动重复创建"
         action.type == PhoneActionType.OPEN_SETTINGS -> "已请求打开系统入口；继续检查当前页面并完成目标"

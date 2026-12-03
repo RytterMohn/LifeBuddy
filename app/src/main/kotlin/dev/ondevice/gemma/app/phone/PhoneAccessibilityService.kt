@@ -263,7 +263,9 @@ class PhoneAccessibilityService : AccessibilityService(), PhoneDriver {
         check(lastScreen?.id == screen.id && action.snapshotId == screen.id) { "快照失效" }
         val run = PhoneController.run.value
         val live = capture(run.allowedPackages, writeScreenFile = false)
-        check(live.fingerprint == screen.fingerprint) { "执行前页面已变化，未执行此步骤" }
+        check(live.fingerprint == screen.fingerprint || (live.packageName == screen.packageName && PhonePolicy.canSafelyRebind(action, screen, live, run.messageRequest))) {
+            "执行前页面已变化，未执行此步骤"
+        }
         check(PhoneController.busy) { "任务已停止" }
         // The last step is the persisted intent for THIS call, not a prior send to replay.
         val pending = run.steps.lastOrNull()

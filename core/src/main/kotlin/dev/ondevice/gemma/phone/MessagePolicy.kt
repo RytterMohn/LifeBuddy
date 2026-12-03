@@ -17,7 +17,8 @@ object MessagePolicy {
     fun recipientMatches(node: ScreenNode, request: MessageRequest): Boolean {
         if (!node.contextHeader || node.editable) return false
         fun normalize(value: String) = if (request.channel == "sms") value.replace(Regex("[\\s()（）-]"), "") else value.trim()
-        return listOf(node.text, node.description).any { normalize(it) == normalize(request.recipient) }
+        val expected = normalize(request.recipient)
+        return expected.isNotEmpty() && listOf(node.text, node.description).any { normalize(it).equals(expected, ignoreCase = true) }
     }
     fun bodyCount(screen: ScreenSnapshot, request: MessageRequest) = screen.nodes.count {
         !it.editable && (it.text == request.body || it.description == request.body)

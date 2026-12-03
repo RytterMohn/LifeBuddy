@@ -52,15 +52,18 @@ class LlamaCppEngine(
         try {
             runCatching { NativeLlama.llamaSetUseGpu(handle, useGpu) }
             check(NativeLlama.llamaLoadModel(handle, modelPath, config.contextWindow)) { "llama.cpp 加载模型失败：$modelPath" }
-            if (mmprojPath.isNotBlank()) {
-                visionLoaded = NativeLlama.llamaLoadVision(handle, mmprojPath)
-                check(visionLoaded) { "llama.cpp 加载视觉投影文件失败：$mmprojPath" }
-            }
             activeBackend = runCatching { NativeLlama.llamaBackendInfo(handle) }.getOrDefault("CPU")
         } catch (error: Throwable) {
             release()
             throw error
         }
+    }
+
+    private fun ensureVisionLoaded() {
+        if (visionLoaded || mmprojPath.isBlank()) return
+        visionLoaded = NativeLlama.llamaLoadVision(handle, mmprojPath)
+        check(visionLoaded) { "llama.cpp 加载视觉投影文件失败：$mmprojPath" }
+        activeBackend = runCatching { NativeLlama.llamaBackendInfo(handle) }.getOrDefault(activeBackend)
     }
 
     override suspend fun warmUp() = withContext(Dispatchers.IO) {
@@ -84,6 +87,9 @@ class LlamaCppEngine(
         serial.withLock {
             try {
                 load()
+                if (imagePaths.isNotEmpty() && mmprojPath.isNotBlank()) {
+                    ensureVisionLoaded()
+                }
                 val context = currentCoroutineContext()
                 context.ensureActive()
                 check(!closed) { "推理引擎已关闭" }

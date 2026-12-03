@@ -150,4 +150,142 @@ class LocalPhonePlannerTest {
         assertContains(prompt, "MessagePrepared: channel=qq")
         assertTrue(prompt.endsWith("<|im_start|>assistant\n<think>\n\n</think>\n\n"))
     }
+
+    @Test fun `guardAction repairs incomplete 4B PREPARE_MESSAGE JSON from user goal`() {
+        val apps = mapOf("com.tencent.mobileqq" to "QQ", "dev.ondevice.gemma.app" to "LifeBuddy 练习页面")
+        val input = PlannerInput("用QQ给Rytter发送 你好", screen.copy(packageName = "dev.ondevice.gemma.app"), apps, emptyList())
+        val raw4b = """{"type":"PREPARE_MESSAGE","reason":"执行 PREPARE_MESSAGE","text":"你好","channel":"app","draftOnly":false}"""
+        val parsed = LocalPhonePlanner.parseAction(raw4b, input.screen)
+        val guarded = LocalPhonePlanner.guardAction(parsed, input)
+        assertEquals(PhoneActionType.PREPARE_MESSAGE, guarded.type)
+        assertEquals("qq", guarded.channel)
+        assertEquals("com.tencent.mobileqq", guarded.packageName)
+        assertEquals("Rytter", guarded.recipient)
+        assertEquals("你好", guarded.text)
+        assertFalse(guarded.draftOnly)
+        assertNull(PhonePolicy.validate(guarded, input.screen, apps.keys))
+    }
+
+    @Test fun `goal without message body asks user first then resumes step by step on reply`() = runBlocking<Unit> {
+        val apps = mapOf("com.tencent.mobileqq" to "QQ", "dev.ondevice.gemma.app" to "LifeBuddy 练习页面")
+        val controlScreen = ScreenSnapshot("ctrl-1", "dev.ondevice.gemma.app", 1L, "fp-ctrl", emptyList())
+        val qqWrongGroup = ScreenSnapshot(
+            id = "qq-group", packageName = "com.tencent.mobileqq", capturedAt = 2L, fingerprint = "fp-grp",
+            nodes = listOf(
+                ScreenNode("n1", description = "返回消息未读1", resourceId = "com.tencent.mobileqq:id/ivTitleBtnLeft", clickable = true, contextHeader = true, region = "top"),
+                ScreenNode("n3", text = "vivo2027届校招offer群", resourceId = "com.tencent.mobileqq:id/2rl", clickable = true, contextHeader = true, region = "top"),
+                ScreenNode("n9", text = "", resourceId = "com.tencent.mobileqq:id/input", clickable = true, editable = true, region = "bottom"),
+            ),
+        )
+        val qqMainList = ScreenSnapshot(
+            id = "qq-list-1", packageName = "com.tencent.mobileqq", capturedAt = 3L, fingerprint = "fp-list-1",
+            nodes = listOf(
+                ScreenNode("n2", description = "搜索", resourceId = "com.tencent.mobileqq:id/yxh", clickable = true, contextHeader = true, region = "top"),
+                ScreenNode("n4", description = "Rytter, ,2911650586,上午11:12,置顶聊天", resourceId = "com.tencent.mobileqq:id/aua", clickable = true, contextHeader = true, region = "top"),
+                ScreenNode("n8", description = "群聊, ,20122条未读", resourceId = "com.tencent.mobileqq:id/aua", clickable = true, region = "mid"),
+                ScreenNode("n63", resourceId = "com.tencent.mobileqq:id/w_i", clickable = true, contextHeader = true, region = "top"),
+                ScreenNode("n64", text = "Rytter", resourceId = "com.tencent.mobileqq:id/3cr", clickTargetId = "n63", contextHeader = true, region = "top"),
+            ),
+        )
+        val qqRytterEmpty = ScreenSnapshot(
+            id = "qq-rytter-0", packageName = "com.tencent.mobileqq", capturedAt = 4L, fingerprint = "fp-ryt-0",
+            nodes = listOf(
+                ScreenNode("n3", text = "Rytter", resourceId = "com.tencent.mobileqq:id/2rl", clickable = true, contextHeader = true, region = "top"),
+                ScreenNode("n9", text = "", resourceId = "com.tencent.mobileqq:id/input", clickable = true, editable = true, region = "bottom"),
+            ),
+        )
+        val qqRytterTyped = ScreenSnapshot(
+            id = "qq-rytter-1", packageName = "com.tencent.mobileqq", capturedAt = 5L, fingerprint = "fp-ryt-1",
+            nodes = listOf(
+                ScreenNode("n3", text = "Rytter", resourceId = "com.tencent.mobileqq:id/2rl", clickable = true, contextHeader = true, region = "top"),
+                ScreenNode("n9", text = "你好", resourceId = "com.tencent.mobileqq:id/input", clickable = true, editable = true, region = "bottom"),
+                ScreenNode("n11", text = "发送", resourceId = "com.tencent.mobileqq:id/fun_btn", clickable = true, region = "bottom"),
+            ),
+        )
+        val qqRytterSent = ScreenSnapshot(
+            id = "qq-rytter-2", packageName = "com.tencent.mobileqq", capturedAt = 6L, fingerprint = "fp-ryt-2",
+            nodes = listOf(
+                ScreenNode("n3", text = "Rytter", resourceId = "com.tencent.mobileqq:id/2rl", clickable = true, contextHeader = true, region = "top"),
+                ScreenNode("n9", text = "", resourceId = "com.tencent.mobileqq:id/input", clickable = true, editable = true, region = "bottom"),
+                ScreenNode("n18", text = "你好", resourceId = "com.tencent.mobileqq:id/mjd", region = "mid"),
+            ),
+        )
+
+        // Reject tapping own top-left QQ profile bar (n64 -> n63)
+        val wrongSelfTap = LocalPhonePlanner.parseAction("""{"action":"TAP","nodeId":"n64","reason":"点Rytter"}""", qqMainList)
+        assertFailsWith<PhonePlanningException> {
+            LocalPhonePlanner.guardAction(
+                wrongSelfTap,
+                PlannerInput("用qq给rytter发送 你好", qqMainList, apps, emptyList(), messageRequest = MessageRequest("qq", "com.tencent.mobileqq", "rytter", "你好", false)),
+            )
+        }
+
+        var currentScreen = controlScreen
+        var mainListObservations = 0
+        val planner = LocalPhonePlanner(
+            complete = { prompt, _ ->
+                when (currentScreen.id) {
+                    "ctrl-1" -> """{"action":"OPEN_APP","app":"QQ","reason":"打开QQ"}"""
+                    "qq-group" -> {
+                        assertContains(prompt, "different chat room")
+                        """{"action":"BACK","reason":"返回消息列表"}"""
+                    }
+                    "qq-list-1" -> {
+                        assertContains(prompt, "[n4]")
+                        // Simulate background unread count ticking in another QQ group while local LLM plans!
+                        currentScreen = qqMainList.copy(
+                            id = "qq-list-ticked",
+                            fingerprint = "fp-list-2",
+                            nodes = qqMainList.nodes.map { if (it.id == "n8") it.copy(description = "群聊, ,20124条未读") else it },
+                        )
+                        """{"action":"TAP","nodeId":"n4","reason":"进入 Rytter 聊天"}"""
+                    }
+                    "qq-rytter-0" -> """{"action":"TYPE","nodeId":"n9","text":"你好","reason":"输入你好"}"""
+                    "qq-rytter-1" -> """{"action":"TAP","nodeId":"n11","reason":"点击发送"}""" // auto-upgraded to SEND_MESSAGE!
+                    else -> error("Unexpected screen ${currentScreen.id}")
+                }
+            },
+            useVision = false,
+        )
+        val driver = object : PhoneDriver {
+            override suspend fun observe(allowed: Set<String>): ScreenSnapshot {
+                if (currentScreen.id == "qq-list-1") mainListObservations++
+                return currentScreen
+            }
+            override suspend fun awaitChange() = Unit
+            override suspend fun execute(action: PhoneAction, screen: ScreenSnapshot): Boolean {
+                currentScreen = when (action.type) {
+                    PhoneActionType.OPEN_APP -> qqWrongGroup
+                    PhoneActionType.BACK -> qqMainList
+                    PhoneActionType.TAP -> {
+                        assertEquals("n4", action.nodeId)
+                        qqRytterEmpty
+                    }
+                    PhoneActionType.TYPE -> qqRytterTyped
+                    PhoneActionType.SEND_MESSAGE -> qqRytterSent
+                    else -> error("Unexpected action ${action.type}")
+                }
+                return true
+            }
+        }
+
+        // Phase 1: User enters "用qq给rytter发送消息" (missing body) -> pauses immediately with ASK_USER
+        val firstStates = mutableListOf<PhoneRun>()
+        PhoneRunner(planner, driver, { _, _ -> true }, firstStates::add, confirmEveryAction = false)
+            .run("用qq给rytter发送消息", apps)
+        val pausedForBody = firstStates.last()
+        assertEquals(RunStatus.PAUSED, pausedForBody.status)
+        assertEquals(PhoneActionType.ASK_USER, pausedForBody.steps.single().action.type)
+        assertContains(pausedForBody.message, "rytter")
+        assertTrue(pausedForBody.canContinueWithReply())
+
+        // Phase 2: User replies "你好" -> resumes step-by-step across real QQ screens and verifies lowercase rytter == Rytter
+        val resumedStates = mutableListOf<PhoneRun>()
+        PhoneRunner(planner, driver, { _, _ -> true }, resumedStates::add, confirmEveryAction = false)
+            .run("你好", apps, resume = pausedForBody)
+        val finished = resumedStates.last()
+        assertEquals(RunStatus.COMPLETED, finished.status)
+        assertEquals(MessageOutcome.VERIFIED, finished.messageOutcome)
+        assertTrue(mainListObservations >= 1)
+    }
 }
