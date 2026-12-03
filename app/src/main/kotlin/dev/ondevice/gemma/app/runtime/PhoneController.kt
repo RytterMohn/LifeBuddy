@@ -2,13 +2,20 @@ package dev.ondevice.gemma.app.runtime
 
 import android.content.Context
 import dev.ondevice.gemma.app.data.AgentSettings
+import dev.ondevice.gemma.app.data.LocalModelConfig
+import dev.ondevice.gemma.app.data.ModelSource
 import dev.ondevice.gemma.app.data.RunStore
 import dev.ondevice.gemma.app.data.AgentMemoryStore
 import dev.ondevice.gemma.app.data.LearningStore
 import dev.ondevice.gemma.app.data.AutoSkillStore
 import dev.ondevice.gemma.app.data.ExtensionStore
 import dev.ondevice.gemma.app.i18n.AppLanguage
+import dev.ondevice.gemma.config.AgentConfig
 import dev.ondevice.gemma.learning.AutoSkillBook
+import dev.ondevice.gemma.llm.GenOptions
+import dev.ondevice.gemma.llm.LlamaCppEngine
+import dev.ondevice.gemma.llm.NativeLlama
+import dev.ondevice.gemma.prompts.ChatMlFormat
 import android.os.Build
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -34,6 +41,13 @@ object PhoneController {
     private val _connected = MutableStateFlow(false)
     val connected = _connected.asStateFlow()
     val busy: Boolean get() = job?.isCompleted == false
+    @Volatile var localVisionCaptureEnabled: Boolean = false
+        private set
+
+    fun releaseLocalEngine() {
+        LocalModelRuntime.release()
+        localVisionCaptureEnabled = false
+    }
 
     fun initialize(context: Context) {
         if (::store.isInitialized) return
@@ -76,17 +90,41 @@ object PhoneController {
         store.kind = if (cloud) "cloud" else "practice"
         val driver = service ?: error("请先开启LifeBuddy 无障碍服务")
         val settings = AgentSettings(context)
-        val extensions = if (cloud) ExtensionStore.get(context).session(allowTools = true) else null
-        val learning = if (cloud && learnFromTask && settings.learningEnabled()) LearningStore.get(context) else null
-        val skillStore=if(learning!=null) autoSkillStore ?: AutoSkillStore.get(context) else null
-        activeSkillStore=skillStore
-        val taskKnowledge=knowledge ?: PhoneKnowledge(if(skillStore==null) AppSkillLibrary.bundled else runCatching {
+        val activeModel = settings.activeModelSelection()
+        val localConfig = settings.discoverLocalModel()
+        val useLocalModel = cloud && activeModel.source == ModelSource.LOCAL
+        val extensions = if (cloud && !useLocalModel) ExtensionStore.get(context).session(allowTools = true) else null
+        val learning = if (cloud && !useLocalModel && learnFromTask && settings.learningEnabled()) LearningStore.get(context) else null
+        val skillStore = if (learning != null) autoSkillStore ?: AutoSkillStore.get(context) else null
+        activeSkillStore = skillStore
+        val taskKnowledge = knowledge ?: PhoneKnowledge(if (skillStore == null) AppSkillLibrary.bundled else runCatching {
             AutoSkillBook.library(skillStore.snapshot()) { pkg ->
-                runCatching { val info=context.packageManager.getPackageInfo(pkg,0)
-                    if(Build.VERSION.SDK_INT>=28) info.longVersionCode.toString() else info.versionCode.toString() }.getOrNull()
+                runCatching { val info = context.packageManager.getPackageInfo(pkg, 0)
+                    if (Build.VERSION.SDK_INT >= 28) info.longVersionCode.toString() else info.versionCode.toString() }.getOrNull()
             }
         }.getOrDefault(AppSkillLibrary.bundled))
-        val planner: PhonePlanner = if (cloud) {
+        val planner: PhonePlanner = if (useLocalModel) {
+            check(NativeLlama.isAvailable()) { "当前 APK 未包含 libllama.so 原生推理库，无法运行本地模型" }
+            check(localConfig.modelPath.isNotBlank() && java.io.File(localConfig.modelPath).isFile) {
+                "未找到本地模型 GGUF 文件，请先在设置中配置或推送到 models 目录"
+            }
+            val engine = LocalModelRuntime.acquire(localConfig)
+            val useVision = localConfig.operateVision && localConfig.useVision && localConfig.mmprojPath.isNotBlank() && java.io.File(localConfig.mmprojPath).isFile
+            localVisionCaptureEnabled = useVision
+            LocalPhonePlanner(
+                complete = { prompt, images ->
+                    engine.streamVisionCompletion(
+                        prompt = prompt,
+                        imagePaths = images,
+                        options = GenOptions(temperature = 0.1f, topP = 0.9f, maxTokens = 256),
+                    )
+                },
+                knowledge = taskKnowledge,
+                useVision = useVision,
+                emptyThinkSuffix = ChatMlFormat.modelUsesEmptyThink(localConfig.modelPath),
+            )
+        } else if (cloud) {
+            localVisionCaptureEnabled = false
             val config = settings.read()
             CloudPhonePlanner.validate(config)
             CloudPhonePlanner(config, Json.encodeToString(AgentMemoryStore.get(context).read()), learning != null, knowledge = taskKnowledge,
@@ -94,7 +132,10 @@ object PhoneController {
                 learning?.habitContext(input.goal + input.followUps.joinToString { it.text }, input.screen.packageName, input.allowedApps.keys)
                     ?: dev.ondevice.gemma.learning.LearningContext("", emptyList())
             }
-        } else PracticePlanner(context.packageName)
+        } else {
+            localVisionCaptureEnabled = false
+            PracticePlanner(context.packageName)
+        }
         val allowed = if (cloud) apps + (context.packageName to "LifeBuddy 练习页面")
             else mapOf(context.packageName to "LifeBuddy 练习页面")
         job = scope.launch(start = CoroutineStart.LAZY) {
@@ -121,6 +162,7 @@ object PhoneController {
                     recordTerminal(RunStatus.PAUSED,"已请求系统创建闹钟或计时器，但后续核对中断。请到时钟查看；不会自动重复创建。")
                 } else recordTerminal(RunStatus.FAILED, error.message ?: "任务失败，请检查设置与当前页面")
             } finally {
+                localVisionCaptureEnabled = false
                 approval?.cancel()
                 approval = null
                 driver.hideOverlay()
@@ -148,6 +190,7 @@ object PhoneController {
 
     fun pause(message: String = "用户暂停") {
         if (!busy) return
+        LocalModelRuntime.cancel()
         job?.cancel()
         approval?.cancel()
         recordTerminal(RunStatus.PAUSED, message)
@@ -156,6 +199,7 @@ object PhoneController {
 
     fun stop() {
         if (!busy) return
+        LocalModelRuntime.cancel()
         job?.cancel()
         approval?.cancel()
         recordTerminal(RunStatus.CANCELLED, "用户已停止任务；已经执行的外部动作不会自动撤销")

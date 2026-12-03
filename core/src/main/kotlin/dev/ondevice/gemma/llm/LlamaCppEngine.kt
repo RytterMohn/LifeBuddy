@@ -23,12 +23,20 @@ import kotlinx.coroutines.sync.withLock
 class LlamaCppEngine(
     private val modelPath: String,
     private val config: AgentConfig,
+    private val mmprojPath: String = "",
+    private val useGpu: Boolean = true,
 ) : InferenceEngine {
 
     private var handle: Long = 0L
+    private var visionLoaded: Boolean = false
     private val serial = Mutex()
     private val lifetime = Any()
     @Volatile private var closed = false
+    @Volatile var activeBackend: String = if (useGpu) "Vulkan GPU" else "CPU"
+        private set
+
+    val visionConfigured: Boolean get() = mmprojPath.isNotBlank()
+    val hasVision: Boolean get() = mmprojPath.isNotBlank() && visionLoaded
 
     override val modelInfo = ModelInfo(
         id = config.modelId,
@@ -42,7 +50,13 @@ class LlamaCppEngine(
         if (handle != 0L) return
         synchronized(lifetime) { handle = NativeLlama.llamaInit() }
         try {
-            check(NativeLlama.llamaLoadModel(handle, modelPath, config.contextWindow)) { "llama.cpp 加载模型失败" }
+            runCatching { NativeLlama.llamaSetUseGpu(handle, useGpu) }
+            check(NativeLlama.llamaLoadModel(handle, modelPath, config.contextWindow)) { "llama.cpp 加载模型失败：$modelPath" }
+            if (mmprojPath.isNotBlank()) {
+                visionLoaded = NativeLlama.llamaLoadVision(handle, mmprojPath)
+                check(visionLoaded) { "llama.cpp 加载视觉投影文件失败：$mmprojPath" }
+            }
+            activeBackend = runCatching { NativeLlama.llamaBackendInfo(handle) }.getOrDefault("CPU")
         } catch (error: Throwable) {
             release()
             throw error
@@ -59,6 +73,13 @@ class LlamaCppEngine(
         prompt: String,
         options: GenOptions,
         onToken: (String) -> Unit,
+    ): String = streamVisionCompletion(prompt, emptyList(), options, onToken)
+
+    suspend fun streamVisionCompletion(
+        prompt: String,
+        imagePaths: List<String>,
+        options: GenOptions = GenOptions(),
+        onToken: (String) -> Unit = {},
     ): String = withContext(Dispatchers.IO) {
         serial.withLock {
             try {
@@ -67,10 +88,18 @@ class LlamaCppEngine(
                 context.ensureActive()
                 check(!closed) { "推理引擎已关闭" }
                 val collector = StringBuilder()
-                NativeLlama.llamaGenerate(handle, prompt, options.temperature, options.topP, options.maxTokens) { piece ->
+                val cb = NativeTokenCallback { piece ->
                     context.ensureActive()
                     collector.append(piece)
                     onToken(piece)
+                }
+                if (imagePaths.isNotEmpty() && visionLoaded) {
+                    NativeLlama.llamaGenerateVision(
+                        handle, prompt, imagePaths.toTypedArray(),
+                        options.temperature, options.topP, options.maxTokens, cb,
+                    )
+                } else {
+                    NativeLlama.llamaGenerate(handle, prompt, options.temperature, options.topP, options.maxTokens, cb)
                 }
                 context.ensureActive()
                 collector.toString()
@@ -88,6 +117,7 @@ class LlamaCppEngine(
         if (handle != 0L) {
             NativeLlama.llamaRelease(handle)
             handle = 0L
+            visionLoaded = false
         }
     }
 
@@ -114,17 +144,36 @@ fun interface NativeTokenCallback {
  * loadLibrary 失败时说明 libllama.so 未打包，请先完成原生编译。
  */
 object NativeLlama {
-    init {
+    private val loaded: Boolean = runCatching {
         System.loadLibrary("llama")
-    }
+        true
+    }.getOrDefault(false)
+
+    fun isAvailable(): Boolean = loaded
 
     external fun llamaInit(): Long
 
+    external fun llamaSetUseGpu(handle: Long, enabled: Boolean)
+
+    external fun llamaBackendInfo(handle: Long): String
+
     external fun llamaLoadModel(handle: Long, modelPath: String, nCtx: Int): Boolean
+
+    external fun llamaLoadVision(handle: Long, mmprojPath: String): Boolean
 
     external fun llamaGenerate(
         handle: Long,
         prompt: String,
+        temperature: Float,
+        topP: Float,
+        maxTokens: Int,
+        callback: NativeTokenCallback,
+    ): String
+
+    external fun llamaGenerateVision(
+        handle: Long,
+        prompt: String,
+        imagePaths: Array<String>,
         temperature: Float,
         topP: Float,
         maxTokens: Int,

@@ -3,8 +3,17 @@ package dev.ondevice.gemma.app.ui
 import dev.ondevice.gemma.app.i18n.tr
 import dev.ondevice.gemma.app.i18n.systemText
 import dev.ondevice.gemma.app.i18n.AppLanguage
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,6 +33,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,8 +43,16 @@ import dev.ondevice.gemma.app.data.AgentSettings
 import dev.ondevice.gemma.app.data.AppCatalog
 import dev.ondevice.gemma.app.data.CloudConfig
 import dev.ondevice.gemma.app.data.ConversationKind
+import dev.ondevice.gemma.app.data.LocalModelConfig
+import dev.ondevice.gemma.app.data.ActiveModelSelection
+import dev.ondevice.gemma.app.data.CloudModelProfile
+import dev.ondevice.gemma.app.data.LocalModelEntry
+import dev.ondevice.gemma.app.data.ModelSource
 import dev.ondevice.gemma.app.model.CloudPhonePlanner
+import dev.ondevice.gemma.app.runtime.LocalModelDownloader
+import dev.ondevice.gemma.app.runtime.LocalModelRuntime
 import dev.ondevice.gemma.app.runtime.PhoneController
+import dev.ondevice.gemma.llm.NativeLlama
 import dev.ondevice.gemma.phone.*
 import kotlinx.coroutines.launch
 
@@ -47,13 +65,32 @@ fun AgentHome(chatViewModel: ChatViewModel, returnTaskId: String = "", onTaskSho
     val connected by PhoneController.connected.collectAsState()
     val run by PhoneController.run.collectAsState()
     val localBusy by chatViewModel.busy.collectAsState()
+    val downloadState by LocalModelDownloader.state.collectAsState()
     val running = run.status in setOf(RunStatus.RUNNING, RunStatus.WAITING_APPROVAL)
+    val hostView = LocalView.current
+    DisposableEffect(running, localBusy, downloadState.running) {
+        hostView.keepScreenOn = running || localBusy || downloadState.running
+        onDispose { hostView.keepScreenOn = false }
+    }
     val history = chatViewModel.history
     val conversations by history.conversations.collectAsState()
     val chatId by chatViewModel.conversationId.collectAsState()
     val initial = remember { history.conversations.value.find { it.id == history.selectedId } }
     var mode by rememberSaveable { mutableStateOf(if (initial != null) { if (ConversationKind.isChat(initial.kind)) "chat" else "operate" } else settings.interactionMode()) }
-    var chatUseCloud by rememberSaveable { mutableStateOf(initial?.kind != ConversationKind.LOCAL) }
+    var activeModel by remember {
+        mutableStateOf(settings.activeModelSelection().let { sel ->
+            when {
+                initial?.kind == ConversationKind.LOCAL && sel.localModelPath.isNotBlank() -> sel.copy(source = ModelSource.LOCAL)
+                initial?.kind == ConversationKind.CLOUD && sel.cloudProfileId.isNotBlank() -> sel.copy(source = ModelSource.CLOUD)
+                else -> sel
+            }.also { settings.saveActiveModelSelection(it) }
+        })
+    }
+    var cloudProfiles by remember { mutableStateOf(settings.readCloudProfiles()) }
+    var localModels by remember { mutableStateOf(settings.listLocalModels()) }
+    var editingProfile by remember { mutableStateOf<CloudModelProfile?>(null) }
+    val chatUseCloud = activeModel.source == ModelSource.CLOUD
+    val useLocalModel = activeModel.source == ModelSource.LOCAL
     var viewedRunId by rememberSaveable { mutableStateOf(initial?.takeUnless { ConversationKind.isChat(it.kind) }?.id.orEmpty()) }
     var goal by rememberSaveable { mutableStateOf("") }
     var showRun by rememberSaveable { mutableStateOf(viewedRunId.isNotBlank()) }
@@ -63,6 +100,7 @@ fun AgentHome(chatViewModel: ChatViewModel, returnTaskId: String = "", onTaskSho
     var selected by remember { mutableStateOf(settings.allowedPackages()) }
     var restrictApps by remember { mutableStateOf(settings.restrictApps()) }
     var config by remember { mutableStateOf(settings.read()) }
+    var localConfig by remember { mutableStateOf(settings.discoverLocalModel()) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var apps by remember { mutableStateOf(AppCatalog.list(context)) }
@@ -81,10 +119,84 @@ fun AgentHome(chatViewModel: ChatViewModel, returnTaskId: String = "", onTaskSho
     LaunchedEffect(run.id, running) {
         if (running) { showRun = true; viewedRunId = run.id; history.selectedId = run.id; mode = "operate" }
     }
+    fun refreshModelLists() {
+        cloudProfiles = settings.readCloudProfiles()
+        localModels = settings.listLocalModels()
+        activeModel = settings.activeModelSelection()
+        config = settings.read()
+        localConfig = settings.discoverLocalModel()
+    }
+    fun applyModel(selection: ActiveModelSelection) {
+        if (running || localBusy) return
+        settings.saveActiveModelSelection(selection)
+        if (selection.source == ModelSource.LOCAL) {
+            localModels.find { it.path == selection.localModelPath }?.let { entry ->
+                val current = settings.readLocalModel()
+                settings.saveLocalModel(current.copy(
+                    enabledForOperate = true,
+                    modelPath = entry.path,
+                    mmprojPath = entry.mmprojPath.ifBlank { current.mmprojPath },
+                ))
+            }
+        }
+        refreshModelLists()
+        chatViewModel.selectCloud(selection.source == ModelSource.CLOUD)
+        chatViewModel.refreshActiveModel()
+        error = ""
+    }
+    val modelLabel = when (activeModel.source) {
+        ModelSource.CLOUD -> cloudProfiles.find { it.id == activeModel.cloudProfileId }?.displayName() ?: tr("添加模型", "Add model")
+        ModelSource.LOCAL -> localModels.find { it.path == activeModel.localModelPath }?.name ?: tr("下载本地模型", "Get local model")
+    }
+    var handledDownloadNonce by rememberSaveable { mutableLongStateOf(downloadState.completedNonce) }
+    LaunchedEffect(downloadState.completedNonce) {
+        if (downloadState.completedNonce > 0L && downloadState.completedNonce != handledDownloadNonce && downloadState.completedModelPath.isNotBlank()) {
+            handledDownloadNonce = downloadState.completedNonce
+            val cur = settings.readLocalModel()
+            settings.saveLocalModel(
+                cur.copy(
+                    enabledForOperate = true,
+                    modelPath = downloadState.completedModelPath,
+                    mmprojPath = downloadState.completedMmprojPath.ifBlank { cur.mmprojPath },
+                    useVision = true,
+                )
+            )
+            refreshModelLists()
+            applyModel(activeModel.copy(source = ModelSource.LOCAL, localModelPath = downloadState.completedModelPath))
+            val fname = File(downloadState.completedModelPath).name.removeSuffix(".gguf")
+            android.widget.Toast.makeText(context, tr("已下载并切换到 $fname", "Downloaded and switched to $fname"), android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+    var importingModel by remember { mutableStateOf(false) }
+    val importModelLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importingModel = true
+        android.widget.Toast.makeText(context, tr("正在导入模型文件，请稍候…", "Importing model file…"), android.widget.Toast.LENGTH_SHORT).show()
+        scope.launch {
+            val imported = importGgufToModelsDir(context, uri, settings.modelsDir(), "model.gguf")
+            importingModel = false
+            refreshModelLists()
+            if (imported == null) {
+                android.widget.Toast.makeText(context, tr("导入失败，请确认文件可读且空间充足", "Import failed; check file access and free space"), android.widget.Toast.LENGTH_LONG).show()
+            } else if (imported.name.contains("mmproj", ignoreCase = true)) {
+                settings.saveLocalModel(settings.readLocalModel().copy(mmprojPath = imported.absolutePath, useVision = true))
+                refreshModelLists(); chatViewModel.refreshLocalConfig()
+                android.widget.Toast.makeText(context, tr("已导入视觉投影 ${imported.name}", "Imported vision projector ${imported.name}"), android.widget.Toast.LENGTH_SHORT).show()
+            } else {
+                applyModel(activeModel.copy(source = ModelSource.LOCAL, localModelPath = imported.absolutePath))
+                android.widget.Toast.makeText(context, tr("已导入并切换到 ${imported.name}", "Imported and switched to ${imported.name}"), android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     fun startOperation() {
         error = ""
         if (!connected) { disclosure = true; return }
-        if (runCatching { CloudPhonePlanner.validate(config) }.isFailure) { error = tr("先在设置中配置模型"); sheet = "settings"; return }
+        val activeLocal = settings.discoverLocalModel()
+        localConfig = activeLocal
+        if (useLocalModel) {
+            if (!NativeLlama.isAvailable()) { error = tr("当前安装包未内置本地推理库 libllama.so", "Native llama library is not bundled in this APK"); sheet = "model"; return }
+            if (activeLocal.modelPath.isBlank() || !java.io.File(activeLocal.modelPath).isFile) { error = tr("请先选择或导入本地 GGUF 模型", "Select or import a local GGUF model first"); sheet = "model"; return }
+        } else if (runCatching { CloudPhonePlanner.validate(config) }.isFailure) { error = tr("请先选择或添加云端模型", "Select or add a cloud model first"); sheet = "model"; return }
         keyboard?.hide()
         runCatching {
             apps=AppCatalog.list(context)
@@ -96,14 +208,14 @@ fun AgentHome(chatViewModel: ChatViewModel, returnTaskId: String = "", onTaskSho
     fun newChat() {
         if (running || localBusy) return
         showRun = false; goal = ""; error = ""; viewedRunId = ""
-        chatUseCloud = true; chatViewModel.selectCloud(true); chatViewModel.clear()
+        chatViewModel.selectCloud(chatUseCloud); chatViewModel.clear()
         history.selectedId = ""
         scope.launch { drawer.close() }
     }
     fun selectMode(next: String) {
-        if (running || localBusy) return
+        if (running || localBusy || next == mode) return
         mode = next; settings.saveInteractionMode(next); sheet = null; error = ""
-        if (next == "chat") { chatUseCloud = true; chatViewModel.selectCloud(true) }
+        if (next == "chat") chatViewModel.selectCloud(chatUseCloud)
     }
     ModalNavigationDrawer(drawerState=drawer,gesturesEnabled=!running,drawerContent={
         HistoryDrawer(history, selectedHistoryId, running || localBusy,
@@ -111,7 +223,15 @@ fun AgentHome(chatViewModel: ChatViewModel, returnTaskId: String = "", onTaskSho
                 if (!running && !localBusy) {
                     mode = if (ConversationKind.isChat(entry.kind)) "chat" else "operate"
                     error = ""; goal = ""
-                    if (ConversationKind.isChat(entry.kind)) { chatUseCloud = entry.kind != ConversationKind.LOCAL; chatViewModel.openConversation(entry.id); showRun = false }
+                    if (ConversationKind.isChat(entry.kind)) {
+                        val wantCloud = entry.kind != ConversationKind.LOCAL
+                        if (wantCloud != chatUseCloud) {
+                            val target = activeModel.copy(source = if (wantCloud) ModelSource.CLOUD else ModelSource.LOCAL)
+                            settings.saveActiveModelSelection(target); activeModel = settings.activeModelSelection()
+                            config = settings.read(); localConfig = settings.discoverLocalModel()
+                        }
+                        chatViewModel.openConversation(entry.id); showRun = false
+                    }
                     else { viewedRunId = entry.id; showRun = true; history.selectedId = entry.id }
                     keyboard?.hide(); scope.launch { drawer.close() }
                 }
@@ -127,26 +247,70 @@ fun AgentHome(chatViewModel: ChatViewModel, returnTaskId: String = "", onTaskSho
         Column(Modifier.fillMaxSize().background(Color.White).statusBarsPadding().navigationBarsPadding().imePadding()) {
             Row(Modifier.fillMaxWidth().height(58.dp).padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically) {
                 GlyphButton("menu",tr("打开侧边栏"),{scope.launch { drawer.open() }})
-                Row(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(enabled=!running && !localBusy) { sheet="mode" }.padding(8.dp),
+                Row(Modifier.weight(1f).padding(8.dp),
                     verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.Center) {
                     Text(selectedTitle ?: "LifeBuddy",modifier=Modifier.weight(1f,fill=false),maxLines=1,overflow=TextOverflow.Ellipsis,fontSize=17.sp,fontWeight=FontWeight.SemiBold)
-                    Spacer(Modifier.width(5.dp)); Glyph("chevron",Modifier.size(16.dp),Muted)
                 }
                 GlyphButton("new",tr("新对话"),{newChat()},!running && !localBusy)
             }
-            if (mode == "chat") Box(Modifier.weight(1f)) { ChatScreen(chatViewModel,chatUseCloud,{sheet="mode"},{sheet="settings"}) }
+            if (downloadState.running && sheet != "model") {
+                Row(
+                    Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .padding(bottom = 4.dp)
+                        .clip(CircleShape)
+                        .background(Soft)
+                        .clickable { refreshModelLists(); sheet = "model" }
+                        .padding(horizontal = 14.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(Modifier.size(6.dp).background(Green, CircleShape))
+                    Text(
+                        tr(
+                            "${downloadState.stageZh} · ${(downloadState.progress * 100).toInt()}%",
+                            "${downloadState.stageEn} · ${(downloadState.progress * 100).toInt()}%",
+                        ),
+                        fontSize = 11.sp,
+                        color = Ink,
+                    )
+                }
+            }
+            if (mode == "chat") Box(Modifier.weight(1f)) {
+                ChatScreen(
+                    viewModel = chatViewModel,
+                    useCloud = chatUseCloud,
+                    modelLabel = modelLabel,
+                    onPickModel = { refreshModelLists(); sheet = "model" },
+                    onSelectMode = { selectMode(it) },
+                    onSettings = { sheet = "settings" },
+                )
+            }
             else {
                 Row(Modifier.align(Alignment.CenterHorizontally).clip(CircleShape).clickable { if(!connected) disclosure=true else sheet="settings" }
                     .padding(horizontal=12.dp,vertical=5.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                     Box(Modifier.size(5.dp).background(if(connected) Green else Color(0xFFC58B36),CircleShape))
-                    Text(if(connected) tr("操作模式 · 自主选择应用与工具") else tr("连接手机，开始操作"),fontSize=11.sp,color=Muted)
+                    Text(if(!connected) tr("连接手机，开始操作") else if (useLocalModel) tr("操作 · 本地离线 · $modelLabel", "Operate · Offline · $modelLabel") else tr("操作 · 云端 · $modelLabel", "Operate · Cloud · $modelLabel"),fontSize=11.sp,color=Muted,maxLines=1,overflow=TextOverflow.Ellipsis)
                 }
                 if(showRun && viewedRun.id.isNotBlank()) key(viewedRun.id) { TaskConversation(viewedRun,Modifier.weight(1f)) }
                 else OperationWelcome(Modifier.weight(1f)) { goal = it; error = "" }
                 if(error.isNotBlank()) Text(systemText(error),Modifier.padding(horizontal=24.dp,vertical=6.dp),color=MaterialTheme.colorScheme.error,fontSize=12.sp)
-                Composer(goal,{goal=it.take(2000)},if (awaitingReply) tr("回复助手的问题，继续任务…") else if (showRun) tr("继续这段对话…") else tr("一句话，告诉我你想做什么…"),
-                    tr("操作"),{sheet="mode"},{startOperation()},enabled=!running && goal.isNotBlank(),busy=running,onStop=PhoneController::stop)
-                Text(tr("发送后由助手操作${if (restrictApps) "所选" else "可用"}应用；可见文字会发送给模型。消息按指令直接发送，可随时暂停。", "The assistant operates ${if (restrictApps) "selected" else "available"} apps. Visible text goes to your model. Requested messages send directly; pause anytime."),fontSize=10.sp,lineHeight=15.sp,color=Muted,
+                Composer(
+                    value = goal,
+                    onChange = { goal = it.take(2000) },
+                    placeholder = if (awaitingReply) tr("回复助手的问题，继续任务…") else if (showRun) tr("继续这段对话…") else tr("一句话，告诉我你想做什么…"),
+                    modelLabel = modelLabel,
+                    isLocalModel = useLocalModel,
+                    onPickModel = { refreshModelLists(); sheet = "model" },
+                    activeMode = "operate",
+                    onSelectMode = { selectMode(it) },
+                    onSend = { startOperation() },
+                    enabled = !running && goal.isNotBlank(),
+                    busy = running,
+                    onStop = PhoneController::stop,
+                )
+                Text(if (useLocalModel) tr("本地离线模式：所有界面文本与截屏仅在手机本地推理，不上传云端。", "Offline local mode: screen text and screenshots stay on this device.")
+                    else tr("发送后由助手操作${if (restrictApps) "所选" else "可用"}应用；可见文字会发送给模型。消息按指令直接发送，可随时暂停。", "The assistant operates ${if (restrictApps) "selected" else "available"} apps. Visible text goes to your model. Requested messages send directly; pause anytime."),fontSize=10.sp,lineHeight=15.sp,color=Muted,
                     modifier=Modifier.padding(horizontal=24.dp).align(Alignment.CenterHorizontally).padding(bottom=9.dp))
             }
         }
@@ -154,13 +318,43 @@ fun AgentHome(chatViewModel: ChatViewModel, returnTaskId: String = "", onTaskSho
     if(sheet != null) ModalBottomSheet(onDismissRequest={sheet=null},sheetState=rememberModalBottomSheetState(skipPartiallyExpanded=true),
         containerColor=Color.White,dragHandle={BottomSheetDefaults.DragHandle(color=Line)}) {
         when(sheet) {
-            "mode" -> Column(Modifier.padding(horizontal=20.dp).padding(bottom=24.dp)) {
-                SheetHeading(tr("选择模式"),tr("同一个助手，两种使用方式。"))
-                OptionRow("chat",tr("聊天"),tr("讨论、写作和问答，不控制手机。"),mode=="chat") { selectMode("chat") }
-                OptionRow("phone",tr("操作"),tr("说出目标，让助手自主选择应用和工具。"),mode=="operate") { selectMode("operate") }
-            }
-            "settings" -> SettingsPanel(config,!running && !localBusy,connected,selected.size,restrictApps,
-                onSave={new -> settings.save(new);config=new;chatViewModel.refreshCloudConfig()},onApps={apps=AppCatalog.list(context);sheet="apps"},onConnect={sheet=null;disclosure=true},
+            "model" -> ModelPickerSheet(
+                active = activeModel,
+                cloudProfiles = cloudProfiles,
+                localModels = localModels,
+                modelsDir = settings.modelsDir(),
+                downloadState = downloadState,
+                enabled = !running && !localBusy && !importingModel,
+                onSelectCloud = { profile -> applyModel(activeModel.copy(source = ModelSource.CLOUD, cloudProfileId = profile.id)); sheet = null },
+                onEditCloud = { profile -> editingProfile = profile; sheet = "cloudEdit" },
+                onSelectLocal = { entry -> applyModel(activeModel.copy(source = ModelSource.LOCAL, localModelPath = entry.path)); sheet = null },
+                onDownloadSpec = { spec -> LocalModelDownloader.start(spec, settings.modelsDir()) },
+                onCancelDownload = { LocalModelDownloader.cancel() },
+                onImportLocal = { importModelLauncher.launch(arrayOf("*/*")) },
+                onLocalSettings = { sheet = "settings" },
+            )
+            "cloudEdit" -> CloudProfileEditor(
+                initial = editingProfile,
+                enabled = !running && !localBusy,
+                onSave = { profile ->
+                    val saved = settings.saveCloudProfile(profile, select = true)
+                    refreshModelLists()
+                    applyModel(activeModel.copy(source = ModelSource.CLOUD, cloudProfileId = saved.id))
+                    editingProfile = null; sheet = null
+                },
+                onDelete = { profile ->
+                    settings.deleteCloudProfile(profile.id)
+                    refreshModelLists()
+                    applyModel(settings.activeModelSelection())
+                    editingProfile = null; sheet = "model"
+                },
+                onCancel = { editingProfile = null; sheet = "model" },
+            )
+            "settings" -> SettingsPanel(localConfig,settings.modelsDir().absolutePath,!running && !localBusy,connected,selected.size,restrictApps,
+                onModels={ refreshModelLists(); sheet="model" },
+                onSaveLocal={new -> settings.saveLocalModel(new.copy(enabledForOperate = useLocalModel));localConfig=settings.discoverLocalModel();refreshModelLists();chatViewModel.refreshLocalConfig()},
+                onScanLocal={val found=settings.discoverLocalModel();settings.saveLocalModel(found);refreshModelLists();chatViewModel.refreshLocalConfig();found},
+                onApps={apps=AppCatalog.list(context);sheet="apps"},onConnect={sheet=null;disclosure=true},
                 onHistory={sheet=null;scope.launch { drawer.open() }},onMemory={sheet="memory"},onTools={sheet="tools"},
                 onRestrict={restrictApps=it;settings.saveRestrictApps(it)},onLearning={sheet="learning"},onExtensions={sheet="extensions"})
             "extensions" -> ExtensionsPanel(!running && !localBusy)
@@ -210,11 +404,49 @@ private fun Suggestion(icon: String,title: String,detail: String,onClick: () -> 
 }
 
 @Composable
-private fun SettingsPanel(config: CloudConfig,enabled: Boolean,connected: Boolean,appCount: Int,restrictApps: Boolean,
-    onSave: (CloudConfig) -> Unit,onApps: () -> Unit,onConnect: () -> Unit,onHistory: () -> Unit,onMemory: () -> Unit,onTools: () -> Unit,onRestrict: (Boolean) -> Unit,onLearning: () -> Unit,onExtensions: () -> Unit) {
+private fun SettingsPanel(localConfig: LocalModelConfig,modelsDirPath: String,enabled: Boolean,connected: Boolean,appCount: Int,restrictApps: Boolean,
+    onModels: () -> Unit,onSaveLocal: (LocalModelConfig) -> Unit,onScanLocal: () -> LocalModelConfig,onApps: () -> Unit,onConnect: () -> Unit,onHistory: () -> Unit,onMemory: () -> Unit,onTools: () -> Unit,onRestrict: (Boolean) -> Unit,onLearning: () -> Unit,onExtensions: () -> Unit) {
     val context = LocalContext.current
-    var draft by remember(config) { mutableStateOf(config) }
-    var notice by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    var localDraft by remember(localConfig) { mutableStateOf(localConfig) }
+    var localNotice by remember { mutableStateOf("") }
+    var importing by remember { mutableStateOf(false) }
+    val nativeReady = remember { NativeLlama.isAvailable() }
+
+    val pickModelLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importing = true
+        localNotice = tr("正在导入主模型 GGUF，请稍候…", "Importing model GGUF, please wait…")
+        scope.launch {
+            val imported = importGgufToModelsDir(context, uri, File(modelsDirPath), "model.gguf")
+            importing = false
+            if (imported != null) {
+                val next = localDraft.copy(modelPath = imported.absolutePath)
+                localDraft = next
+                onSaveLocal(next)
+                localNotice = tr("已导入主模型：${imported.name}", "Imported model: ${imported.name}")
+            } else {
+                localNotice = tr("导入失败，请确认文件可读且空间充足", "Import failed; check file access and free space")
+            }
+        }
+    }
+    val pickMmprojLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importing = true
+        localNotice = tr("正在导入视觉投影 mmproj，请稍候…", "Importing mmproj GGUF, please wait…")
+        scope.launch {
+            val imported = importGgufToModelsDir(context, uri, File(modelsDirPath), "mmproj-model.gguf")
+            importing = false
+            if (imported != null) {
+                val next = localDraft.copy(mmprojPath = imported.absolutePath, useVision = true)
+                localDraft = next
+                onSaveLocal(next)
+                localNotice = tr("已导入视觉投影：${imported.name}", "Imported mmproj: ${imported.name}")
+            } else {
+                localNotice = tr("导入失败，请确认文件可读且空间充足", "Import failed; check file access and free space")
+            }
+        }
+    }
     Column(Modifier.fillMaxWidth().fillMaxHeight(.88f).verticalScroll(rememberScrollState()).padding(horizontal=24.dp).padding(bottom=24.dp),
         verticalArrangement=Arrangement.spacedBy(12.dp)) {
         SheetHeading(tr("设置"),tr("把模型和手机连接起来。"))
@@ -226,17 +458,55 @@ private fun SettingsPanel(config: CloudConfig,enabled: Boolean,connected: Boolea
         }
         OptionRow("plus",tr("扩展中心", "Extensions"),tr("导入技能包，连接 MCP 工具服务。", "Import skills and connect MCP tool services."),onClick=onExtensions)
         HorizontalDivider(color=Line)
-        Text(tr("云端模型"),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
-        OutlinedTextField(draft.baseUrl,{draft=draft.copy(baseUrl=it)},label={Text(tr("HTTPS API 基础地址"))},placeholder={Text("https://…/v1")},
-            modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(16.dp),singleLine=true,enabled=enabled)
-        OutlinedTextField(draft.model,{draft=draft.copy(model=it)},label={Text(tr("模型名称"))},modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(16.dp),singleLine=true,enabled=enabled)
-        OutlinedTextField(draft.apiKey,{draft=draft.copy(apiKey=it)},label={Text("API Key")},visualTransformation=PasswordVisualTransformation(),
-            modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(16.dp),singleLine=true,enabled=enabled)
-        Text(tr("兼容 Chat Completions 与 function tools。地址填写到 API 根路径；Key 加密保存在本机。保存不会发起模型请求。"),fontSize=12.sp,lineHeight=19.sp,color=Muted)
-        if(notice.isNotEmpty()) Text(systemText(notice),fontSize=12.sp,color=Green)
-        Button(onClick={runCatching {CloudPhonePlanner.validate(draft);onSave(draft)}.onSuccess {notice=tr("已保存，尚未请求模型")}.onFailure {notice=it.message ?: tr("保存失败")}},
-            enabled=enabled,modifier=Modifier.fillMaxWidth().height(48.dp)) {Text(tr("保存模型设置"))}
-        TextButton(onClick={runCatching {onSave(CloudConfig());draft=CloudConfig()}.onSuccess {notice=tr("模型凭据已清除")}.onFailure {notice=tr("清除失败")}},enabled=enabled) {Text(tr("清除模型凭据"))}
+        OptionRow("cloud",tr("模型管理", "Models"),tr("添加多个云端模型、切换本地 GGUF 模型。也可在输入框右侧直接切换。", "Add cloud models and switch local GGUF models. Also available from the composer."),onClick=onModels)
+        HorizontalDivider(color=Line)
+        Text(tr("本地推理（MiniCPM-V）", "Local inference (MiniCPM-V)"),fontSize=14.sp,fontWeight=FontWeight.SemiBold)
+        Text(
+            if (nativeReady) tr("原生多模态引擎 libllama.so 已就绪（支持 GGUF + mmproj 视觉）。", "Native multimodal engine libllama.so is ready (GGUF + mmproj vision).")
+            else tr("当前安装包未包含 libllama.so，请使用含 NDK 原生库构建的 APK。", "libllama.so is not bundled in this APK."),
+            fontSize=12.sp, lineHeight=18.sp, color=if (nativeReady) Green else MaterialTheme.colorScheme.error,
+        )
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(tr("操作时使用截屏视觉", "Screenshot vision while operating"),fontSize=14.sp)
+                Text(tr("让本地模型看图标；每步约多 40–60 秒，默认关闭。聊天识图不受影响", "Lets the local model see icons; adds ~40–60s per step, off by default. Chat image Q&A is unaffected"),fontSize=12.sp,color=Muted)
+            }
+            Switch(localDraft.operateVision, onCheckedChange={ val next = localDraft.copy(operateVision = it); localDraft = next; onSaveLocal(next) }, enabled=enabled && !importing)
+        }
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(tr("Vulkan GPU 硬件加速", "Vulkan GPU acceleration"),fontSize=14.sp)
+                Text(tr("利用手机 GPU 加速 MiniCPM-V 视觉与推理，不支持时自动回退 CPU", "Accelerates MiniCPM-V vision and LLM on mobile GPU; auto-falls back to CPU"),fontSize=12.sp,color=Muted)
+            }
+            Switch(localDraft.useGpu, onCheckedChange={ val next = localDraft.copy(useGpu = it); localDraft = next; onSaveLocal(next) }, enabled=enabled && !importing)
+        }
+        OutlinedTextField(localDraft.modelPath,{localDraft=localDraft.copy(modelPath=it)},label={Text(tr("主模型 GGUF 路径", "Model GGUF path"))},
+            placeholder={Text("$modelsDirPath/MiniCPM-V-4_7-1B-Q4_K_M.gguf")},modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(16.dp),singleLine=true,enabled=enabled && !importing)
+        OutlinedTextField(localDraft.mmprojPath,{localDraft=localDraft.copy(mmprojPath=it)},label={Text(tr("视觉投影 mmproj GGUF 路径（可选）", "Vision mmproj GGUF path (optional)"))},
+            placeholder={Text("$modelsDirPath/mmproj-model-f16.gguf")},modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(16.dp),singleLine=true,enabled=enabled && !importing)
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick={ pickModelLauncher.launch(arrayOf("*/*")) }, enabled=enabled && !importing, modifier=Modifier.weight(1f).height(42.dp)) {
+                Text(tr("导入主模型 GGUF", "Import Model"), fontSize=11.sp)
+            }
+            OutlinedButton(onClick={ pickMmprojLauncher.launch(arrayOf("*/*")) }, enabled=enabled && !importing, modifier=Modifier.weight(1f).height(42.dp)) {
+                Text(tr("导入 mmproj", "Import mmproj"), fontSize=11.sp)
+            }
+        }
+        Text(tr("默认模型目录：$modelsDirPath", "Default models directory: $modelsDirPath"),fontSize=11.sp,lineHeight=17.sp,color=Muted)
+        if(localNotice.isNotEmpty()) Text(localNotice,fontSize=12.sp,color=Green)
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick={
+                val scanned = onScanLocal()
+                localDraft = scanned
+                localNotice = if (scanned.modelPath.isNotBlank()) tr("已检测到模型：${File(scanned.modelPath).name}", "Found: ${File(scanned.modelPath).name}")
+                    else tr("目录中未找到 .gguf 文件，请导入或推送模型", "No .gguf files found; import or push a model")
+            }, enabled=enabled && !importing, modifier=Modifier.weight(1f).height(44.dp)) { Text(tr("扫描目录", "Scan folder"), fontSize=12.sp) }
+            Button(onClick={ onSaveLocal(localDraft); localNotice = tr("已保存本地模型设置", "Local model settings saved") },
+                enabled=enabled && !importing, modifier=Modifier.weight(1f).height(44.dp)) { Text(tr("保存本地配置", "Save local"), fontSize=12.sp) }
+        }
+        TextButton(onClick={ LocalModelRuntime.release(); localNotice = tr("已释放本地模型内存", "Local model memory released") }, enabled=enabled && !importing) {
+            Text(tr("释放本地模型内存", "Release local model RAM"), fontSize=12.sp)
+        }
         HorizontalDivider(color=Line)
         OptionRow("phone",tr("手机操作服务"),if(connected) tr("已连接 · 普通步骤自动执行") else tr("尚未连接，前往开启"),onClick=onConnect)
         Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
@@ -275,4 +545,35 @@ private fun AppPicker(apps: List<Pair<String,String>>,selected: Set<String>,enab
         }
         Button(onClick=onDone,modifier=Modifier.fillMaxWidth().height(48.dp)) {Text(tr("完成 · 已选择 ${selected.size} 个", "Done · ${selected.size} selected"))}
     }
+}
+
+private suspend fun importGgufToModelsDir(
+    context: Context,
+    uri: Uri,
+    modelsDir: File,
+    fallbackName: String,
+): File? = withContext(Dispatchers.IO) {
+    runCatching {
+        modelsDir.mkdirs()
+        var displayName = fallbackName
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val candidate = cursor.getString(idx)?.trim().orEmpty()
+                    if (candidate.isNotBlank()) displayName = candidate
+                }
+            }
+        }
+        val safeName = displayName.replace(Regex("""[^A-Za-z0-9._-]"""), "_")
+            .let { if (it.endsWith(".gguf", ignoreCase = true)) it else "$it.gguf" }
+        val target = File(modelsDir, safeName)
+        val tmp = File(modelsDir, "$safeName.part")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(tmp).use { output -> input.copyTo(output, bufferSize = 256 * 1024) }
+        } ?: return@runCatching null
+        if (target.exists()) target.delete()
+        check(tmp.renameTo(target)) { "rename failed" }
+        target
+    }.getOrNull()
 }

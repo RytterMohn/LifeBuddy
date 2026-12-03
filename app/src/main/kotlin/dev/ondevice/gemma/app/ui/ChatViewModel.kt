@@ -9,10 +9,12 @@ import androidx.lifecycle.viewModelScope
 import dev.ondevice.gemma.agent.Agent
 import dev.ondevice.gemma.agent.AgentLoop
 import dev.ondevice.gemma.config.AgentConfig
-import dev.ondevice.gemma.llm.InferenceEngine
-import dev.ondevice.gemma.llm.LlamaCppEngine
+import dev.ondevice.gemma.llm.GenOptions
+import dev.ondevice.gemma.llm.NativeLlama
+import dev.ondevice.gemma.prompts.ChatMlFormat
 import dev.ondevice.gemma.app.data.*
 import dev.ondevice.gemma.app.model.CloudApiClient
+import dev.ondevice.gemma.app.runtime.LocalModelRuntime
 import dev.ondevice.gemma.cloud.CloudChatAgent
 import dev.ondevice.gemma.app.i18n.AppLanguage
 import dev.ondevice.gemma.llm.ChatMessage
@@ -21,7 +23,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.*
-import kotlinx.serialization.encodeToString
 import java.io.File
 
 typealias UiMessage = HistoryMessage
@@ -32,16 +33,20 @@ class ChatViewModel(private val app: Application) : AndroidViewModel(app) {
     val historyNotice = MutableStateFlow("")
     val modelStatus = MutableStateFlow(tr("未加载"))
     val harnessPhase = MutableStateFlow(tr("正在思考…"))
-    private var engine: InferenceEngine? = null
     private var activeJob: Job? = null
-    private val agent: Agent by lazy { createAgent() }
+    private val mockAgent: Agent by lazy { AgentLoop.mock(AgentConfig(contextWindow = 4096)) }
     private var cloudAgent: CloudChatAgent? = null
     private var cloudConfig: CloudConfig? = null
+    private var localConfig: LocalModelConfig = LocalModelConfig()
     private var cloudMode = true
     private var savedContext = "[]"
+    private val localHistory = mutableListOf<ChatMessage>()
     private var localStatus = tr("本地模型尚未加载")
     val cloudReady = MutableStateFlow(false)
     val cloudDestination = MutableStateFlow("")
+    val localReady = MutableStateFlow(false)
+    val localVisionReady = MutableStateFlow(false)
+    val localModelName = MutableStateFlow("")
     private val messages = MutableStateFlow<List<UiMessage>>(emptyList())
     private val streaming = MutableStateFlow<String?>(null)
     val messagesFlow: StateFlow<List<UiMessage>> = messages
@@ -50,6 +55,7 @@ class ChatViewModel(private val app: Application) : AndroidViewModel(app) {
 
     init {
         refreshCloudConfig()
+        refreshLocalConfig()
         history.load(history.selectedId)?.takeIf { ConversationKind.isChat(it.summary.kind) }?.let { openConversation(it.summary.id) }
     }
 
@@ -69,6 +75,25 @@ class ChatViewModel(private val app: Application) : AndroidViewModel(app) {
         if (cloudMode) modelStatus.value = if (cloudReady.value) tr("${config.model} · 聊天模式", "${config.model} · Chat") else tr("配置模型后，就可以开始对话")
     }
 
+    fun refreshLocalConfig() {
+        if (busy.value) return
+        val discovered = AgentSettings(app).discoverLocalModel()
+        localConfig = discovered
+        val nativeOk = NativeLlama.isAvailable()
+        val modelFile = discovered.modelPath.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+        val mmprojFile = discovered.mmprojPath.takeIf { discovered.useVision && it.isNotBlank() }?.let(::File)?.takeIf { it.isFile }
+        localReady.value = nativeOk && modelFile != null
+        localVisionReady.value = nativeOk && modelFile != null && mmprojFile != null
+        localModelName.value = modelFile?.name.orEmpty()
+        localStatus = when {
+            localVisionReady.value -> tr("本地离线 · ${modelFile!!.name}（支持相册识图）", "Offline · ${modelFile!!.name} (Vision ready)")
+            localReady.value -> tr("本地离线 · ${modelFile!!.name}（纯文本）", "Offline · ${modelFile!!.name} (Text only)")
+            !nativeOk -> tr("演示模式 · 未打包 libllama.so", "Demo · libllama.so missing")
+            else -> tr("本地离线 · 请在设置中放入 MiniCPM GGUF 模型", "Offline · Add MiniCPM GGUF in Settings")
+        }
+        if (!cloudMode) modelStatus.value = localStatus
+    }
+
     fun selectCloud(value: Boolean) {
         if (busy.value) return
         if (value != cloudMode) {
@@ -76,7 +101,13 @@ class ChatViewModel(private val app: Application) : AndroidViewModel(app) {
             clear()
         }
         history.selectedId = conversationId.value
-        if (value) refreshCloudConfig() else { agent; modelStatus.value = localStatus }
+        if (value) refreshCloudConfig() else refreshLocalConfig()
+    }
+
+    fun refreshActiveModel() {
+        if (busy.value) return
+        refreshCloudConfig()
+        refreshLocalConfig()
     }
 
     fun openConversation(id: String) {
@@ -91,35 +122,58 @@ class ChatViewModel(private val app: Application) : AndroidViewModel(app) {
         savedContext = record.context
         historyNotice.value = ""
         restoreContext()
-        if (cloudMode) refreshCloudConfig() else { modelStatus.value = localStatus }
+        if (cloudMode) refreshCloudConfig() else refreshLocalConfig()
     }
 
     private fun restoreContext() {
         runCatching {
             val state = Json.parseToJsonElement(savedContext)
-            if (cloudMode) cloudAgent?.restoreState(state)
-            else agent.restoreMemory(state.jsonArray.map { element ->
-                val message = element.jsonObject
-                ChatMessage(Role.valueOf(message.getValue("role").jsonPrimitive.content),
-                    message.getValue("content").jsonPrimitive.content, message["toolCallId"]?.jsonPrimitive?.contentOrNull)
-            })
+            if (cloudMode) {
+                cloudAgent?.restoreState(state)
+            } else {
+                val restored = state.jsonArray.map { element ->
+                    val message = element.jsonObject
+                    ChatMessage(
+                        Role.valueOf(message.getValue("role").jsonPrimitive.content),
+                        message.getValue("content").jsonPrimitive.content,
+                        message["toolCallId"]?.jsonPrimitive?.contentOrNull,
+                    )
+                }
+                localHistory.clear()
+                localHistory.addAll(restored)
+                mockAgent.restoreMemory(restored)
+            }
         }.onFailure {
-            if (cloudMode) cloudAgent?.clear() else agent.clearMemory()
+            if (cloudMode) cloudAgent?.clear() else {
+                localHistory.clear()
+                mockAgent.clearMemory()
+            }
             historyNotice.value = tr("这条对话的模型上下文无法恢复，历史消息仍保留。下一次回复将从当前问题开始。")
         }
     }
 
     private fun contextSnapshot(): String = if (cloudMode) cloudAgent!!.snapshotState().toString() else JsonArray(
-        agent.snapshotMemory().map { message -> buildJsonObject {
+        localHistory.map { message -> buildJsonObject {
             put("role", message.role.name); put("content", message.content)
             message.toolCallId?.let { put("toolCallId", it) }
         } }
     ).toString()
 
-    fun send(text: String) {
-        val input = text.trim()
+    fun send(text: String, imagePath: String = "") {
+        val trimmed = text.trim()
+        val validImage = imagePath.trim().takeIf { it.isNotEmpty() && File(it).isFile }.orEmpty()
+        val input = when {
+            trimmed.isNotEmpty() -> trimmed
+            validImage.isNotEmpty() -> tr("请描述这张图片的内容。", "Please describe this image.")
+            else -> ""
+        }
         if (input.isEmpty() || input.length > 4000 || busy.value) return
-        if (cloudMode) { refreshCloudConfig(); if (cloudAgent == null) return }
+        if (cloudMode) {
+            refreshCloudConfig()
+            if (cloudAgent == null) return
+        } else {
+            refreshLocalConfig()
+        }
         busy.value = true
         activeJob = viewModelScope.launch {
             var draft: UiMessage? = null
@@ -158,28 +212,92 @@ class ChatViewModel(private val app: Application) : AndroidViewModel(app) {
                 historyNotice.value = ""
                 if (conversationId.value.isEmpty()) conversationId.value = history.createChat(
                     if (cloudMode) ConversationKind.CLOUD else ConversationKind.LOCAL, input)
-                append(Role.USER, input)
-                ensureDraft()
+                val userDetail = if (!cloudMode && validImage.isNotEmpty()) {
+                    buildJsonObject { put("imagePath", validImage) }.toString()
+                } else ""
+                append(Role.USER, input, detail = userDetail)
+                val activeDraft = ensureDraft()
                 streaming.value = ""
                 harnessPhase.value = tr("正在思考…")
-                val answer = if (cloudMode) cloudAgent!!.chat(input, onText = { piece ->
-                    token(piece)
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastSave >= 400) {
-                        val pending = ensureDraft()
-                        val content = partial.toString()
-                        withContext(Dispatchers.IO) { history.updateMessage(pending.id, content, "streaming") }
-                        lastSave = now
+
+                var localMetaDetail = ""
+                val answer = if (cloudMode) {
+                    cloudAgent!!.chat(input, onText = { piece ->
+                        token(piece)
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastSave >= 400) {
+                            val pending = ensureDraft()
+                            val content = partial.toString()
+                            withContext(Dispatchers.IO) { history.updateMessage(pending.id, content, "streaming") }
+                            lastSave = now
+                        }
+                    }, onPhase = { harnessPhase.value = it }) { event -> tool(event.name, event.arguments, event.result) }
+                } else if (localReady.value) {
+                    val engine = LocalModelRuntime.acquire(localConfig)
+                    val useImage = validImage.isNotEmpty() && localVisionReady.value && engine.visionConfigured
+                    harnessPhase.value = if (useImage) {
+                        tr("本地 MiniCPM-V 正在看图并推理…", "Local MiniCPM-V analyzing image…")
+                    } else {
+                        tr("本地 MiniCPM 正在离线推理…", "Local MiniCPM thinking offline…")
                     }
-                }, onPhase = { harnessPhase.value = it }) { event -> tool(event.name, event.arguments, event.result) }
-                else agent.chat(input, onToken = { piece ->
-                    token(piece)
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastSave >= 400) {
-                        history.updateMessage(ensureDraft().id, partial.toString(), "streaming"); lastSave = now
+                    val prompt = ChatMlFormat.buildPrompt(
+                        history = localHistory + ChatMessage(Role.USER, input),
+                        hasCurrentImage = useImage,
+                        disableThinking = ChatMlFormat.modelUsesEmptyThink(localConfig.modelPath),
+                    )
+                    val startedAt = SystemClock.elapsedRealtime()
+                    var firstTokenAt = 0L
+                    var chunks = 0
+                    val raw = engine.streamVisionCompletion(
+                        prompt = prompt,
+                        imagePaths = if (useImage) listOf(validImage) else emptyList(),
+                        options = GenOptions(temperature = 0.35f, topP = 0.9f, maxTokens = 512),
+                    ) { piece ->
+                        if (firstTokenAt == 0L) firstTokenAt = SystemClock.elapsedRealtime()
+                        chunks += 1
+                        token(piece)
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastSave >= 400) {
+                            history.updateMessage(activeDraft.id, partial.toString(), "streaming")
+                            lastSave = now
+                        }
                     }
-                }, onTool = { call, result -> tool(call.name, call.arguments, result) }).answer
-                val detail = if (cloudMode) buildJsonObject { put("harness", Json.encodeToJsonElement(cloudAgent!!.lastStats)) }.toString() else ""
+                    val finishedAt = SystemClock.elapsedRealtime()
+                    val cleaned = ChatMlFormat.cleanOutput(raw)
+                    val elapsedMs = (finishedAt - startedAt).coerceAtLeast(1L)
+                    val ttftMs = if (firstTokenAt > 0L) (firstTokenAt - startedAt).coerceAtLeast(1L) else elapsedMs
+                    val decodeMs = if (firstTokenAt > 0L && finishedAt > firstTokenAt) finishedAt - firstTokenAt else elapsedMs
+                    val tps = if (chunks > 0 && decodeMs > 0L) (chunks * 1000.0 / decodeMs) else 0.0
+                    localHistory.add(ChatMessage(Role.USER, if (useImage) "[图片] $input" else input))
+                    localHistory.add(ChatMessage(Role.MODEL, cleaned))
+                    localMetaDetail = buildJsonObject {
+                        put("local", buildJsonObject {
+                            put("model", localModelName.value)
+                            put("backend", engine.activeBackend)
+                            put("elapsedMs", elapsedMs)
+                            put("ttftMs", ttftMs)
+                            put("tps", ((tps * 10).toInt() / 10.0))
+                            put("vision", useImage)
+                            put("chunks", chunks)
+                        })
+                    }.toString()
+                    cleaned
+                } else {
+                    val fallback = mockAgent.chat(input, onToken = { piece ->
+                        token(piece)
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastSave >= 400) {
+                            history.updateMessage(activeDraft.id, partial.toString(), "streaming"); lastSave = now
+                        }
+                    }, onTool = { call, result -> tool(call.name, call.arguments, result) }).answer
+                    localHistory.clear()
+                    localHistory.addAll(mockAgent.snapshotMemory())
+                    fallback
+                }
+
+                val detail = if (cloudMode) {
+                    buildJsonObject { put("harness", Json.encodeToJsonElement(cloudAgent!!.lastStats)) }.toString()
+                } else localMetaDetail
                 val completed = ensureDraft().copy(content = answer, state = "complete", detail = detail)
                 val nextContext = contextSnapshot()
                 // Final answer and protocol context commit together, so restored tools stay paired.
@@ -208,8 +326,8 @@ class ChatViewModel(private val app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun stop() { engine?.cancel(); activeJob?.cancel() }
-    override fun onCleared() { stop(); engine?.close(); super.onCleared() }
+    fun stop() { LocalModelRuntime.cancel(); activeJob?.cancel() }
+    override fun onCleared() { stop(); super.onCleared() }
 
     /** New conversation: old messages remain in history. The empty draft is not listed. */
     fun clear() {
@@ -217,36 +335,12 @@ class ChatViewModel(private val app: Application) : AndroidViewModel(app) {
         conversationId.value = ""
         history.selectedId = ""
         savedContext = "[]"
-        if (cloudMode) cloudAgent?.clear() else agent.clearMemory()
+        if (cloudMode) cloudAgent?.clear() else {
+            localHistory.clear()
+            mockAgent.clearMemory()
+        }
         messages.value = emptyList()
         streaming.value = null
         historyNotice.value = ""
-    }
-
-    /** 引擎装配：优先 llama.cpp，缺模型文件/so 时回退 Mock（README 有说明） */
-    private fun createAgent(): Agent {
-        val config = AgentConfig(contextWindow = 4096)
-        val modelDir = File(app.getExternalFilesDir(null), "models")
-        val candidate = listOf(
-            "gemma-3-4b-it-Q4_K_M.gguf",
-            "gemma-3-1b-it-Q4_K_M.gguf",
-        ).map { File(modelDir, it) }.firstOrNull { it.exists() }
-
-        return if (candidate != null) {
-            // 真实引擎：libllama.so 需随 APK 打包（native/ 编译产物）
-            try {
-                val local = LlamaCppEngine(candidate.absolutePath, config)
-                engine = local
-                localStatus = tr("本地模型：${candidate.name}（首次发送时加载）", "Local model: ${candidate.name} (loads on first message)")
-                AgentLoop.assemble(local, config)
-            } catch (e: UnsatisfiedLinkError) {
-                // 尚未编译原生库：回退 Mock，保证 UI 可跑通
-                localStatus = tr("演示模式：缺少本地推理库")
-                AgentLoop.mock(config)
-            }
-        } else {
-            localStatus = tr("演示模式：未安装本地模型，回答为测试回显")
-            AgentLoop.mock(config)
-        }
     }
 }

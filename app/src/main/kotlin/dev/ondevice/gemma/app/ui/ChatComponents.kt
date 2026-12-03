@@ -1,9 +1,11 @@
 package dev.ondevice.gemma.app.ui
 
 import dev.ondevice.gemma.app.i18n.tr
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -19,20 +21,27 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ondevice.gemma.app.R
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
 
 internal val Ink = Color(0xFF202123)
 internal val Muted = Color(0xFF77797D)
@@ -84,6 +93,14 @@ internal fun Glyph(name: String, modifier: Modifier = Modifier, color: Color = I
                 drawRoundRect(color, Offset(9 * u, 9 * u), Size(11 * u, 11 * u), androidx.compose.ui.geometry.CornerRadius(2.2f * u), style = Stroke(1.7f * u))
                 path(15f to 9f, 15f to 5f, 5f to 5f, 5f to 15f, 9f to 15f)
             }
+            "image" -> {
+                drawRoundRect(color, Offset(3 * u, 4 * u), Size(18 * u, 16 * u), androidx.compose.ui.geometry.CornerRadius(2.5f * u), style = Stroke(1.7f * u))
+                drawCircle(color, 1.5f * u, Offset(8.5f * u, 9f * u))
+                path(4.5f to 17.5f, 10f to 12.2f, 14f to 15.8f, 16.5f to 13.5f, 19.5f to 17.5f)
+            }
+            "cloud" -> {
+                path(6.5f to 18f, 17.5f to 18f, 20f to 16.5f, 20.5f to 13.5f, 18.5f to 11.2f, 16.5f to 11f, 15.5f to 7.8f, 12.2f to 6.5f, 9f to 7.8f, 7.8f to 10.8f, 5.2f to 11.5f, 4f to 14.2f, 5f to 17f, 6.5f to 18f)
+            }
             else -> { path(12f to 2f,15f to 9f,22f to 12f,15f to 15f,12f to 22f,9f to 15f,2f to 12f,9f to 9f,12f to 2f) }
         }
     }
@@ -133,8 +150,52 @@ internal fun CopyActionButton(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-internal fun UserMessage(text: String) {
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+internal fun LocalImageThumbnail(path: String, modifier: Modifier = Modifier) {
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = path) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val file = File(path)
+                if (!file.isFile) return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                var sample = 1
+                val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                while (maxDim / sample > 768) sample *= 2
+                BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+                    ?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    val ready = bitmap
+    if (ready != null) {
+        Image(
+            bitmap = ready,
+            contentDescription = tr("本地图片", "Local image"),
+            contentScale = ContentScale.Crop,
+            modifier = modifier,
+        )
+    } else {
+        Box(
+            modifier.background(Line),
+            contentAlignment = Alignment.Center,
+        ) {
+            Glyph("image", Modifier.size(20.dp), Muted)
+        }
+    }
+}
+
+@Composable
+internal fun UserMessage(text: String, imagePath: String = "") {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (imagePath.isNotBlank()) {
+            LocalImageThumbnail(
+                path = imagePath,
+                modifier = Modifier
+                    .widthIn(min = 120.dp, max = 220.dp)
+                    .heightIn(min = 90.dp, max = 180.dp)
+                    .clip(RoundedCornerShape(18.dp)),
+            )
+        }
         SelectionContainer {
             Text(
                 text,
@@ -147,32 +208,160 @@ internal fun UserMessage(text: String) {
 }
 
 @Composable
-internal fun Composer(
-    value: String, onChange: (String) -> Unit, placeholder: String,
-    mode: String, onMode: () -> Unit, onSend: () -> Unit,
-    enabled: Boolean, busy: Boolean = false, onStop: () -> Unit = {}, readOnly: Boolean = false,
+internal fun ModeSegmentedBar(
+    mode: String,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Column(Modifier.fillMaxWidth().padding(horizontal=16.dp).padding(top=8.dp,bottom=8.dp)
-        .clip(RoundedCornerShape(28.dp)).background(Soft).padding(8.dp)) {
-        BasicTextField(value, onChange, modifier=Modifier.fillMaxWidth().padding(horizontal=12.dp,vertical=10.dp).heightIn(min=26.dp,max=130.dp),
-            enabled=!busy, readOnly=readOnly, textStyle=LocalTextStyle.current.copy(color=Ink,fontSize=16.sp,lineHeight=24.sp),
-            cursorBrush=SolidColor(Ink), decorationBox={ inner ->
-                Box { if(value.isEmpty()) Text(placeholder,color=Muted,fontSize=16.sp); inner() }
-            })
-        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-            Row(Modifier.clip(CircleShape).clickable(enabled=!busy,onClick=onMode).padding(horizontal=12.dp,vertical=10.dp),
-                verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-                Glyph("settings",Modifier.size(18.dp))
-                Text(mode,fontSize=12.sp,fontWeight=FontWeight.Medium)
-                Glyph("chevron",Modifier.size(14.dp),Muted)
-            }
-            Spacer(Modifier.weight(1f))
-            IconButton(onClick=if(busy) onStop else onSend, enabled=enabled || busy,
-                modifier=Modifier.size(40.dp).clip(CircleShape).background(if(enabled || busy) Ink else Color(0xFFDEDEDE))
-                    .semantics { contentDescription = if(busy) tr("停止任务") else tr("发送任务") }) {
-                Glyph(if(busy) "stop" else "arrow",color=Color.White)
+    Row(
+        modifier
+            .clip(CircleShape)
+            .background(Soft)
+            .border(1.dp, Line, CircleShape)
+            .padding(3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        listOf("chat" to tr("聊天", "Chat"), "operate" to tr("操作", "Operate")).forEach { (id, label) ->
+            val selected = mode == id
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .background(if (selected) Ink else Color.Transparent)
+                    .clickable(enabled = enabled && !selected) { onSelect(id) }
+                    .padding(horizontal = 18.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    fontSize = 12.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = when {
+                        selected -> Color.White
+                        enabled -> Muted
+                        else -> Muted.copy(alpha = 0.45f)
+                    },
+                )
             }
         }
+    }
+}
+
+@Composable
+internal fun Composer(
+    value: String,
+    onChange: (String) -> Unit,
+    placeholder: String,
+    modelLabel: String,
+    isLocalModel: Boolean,
+    onPickModel: () -> Unit,
+    activeMode: String,
+    onSelectMode: (String) -> Unit,
+    onSend: () -> Unit,
+    enabled: Boolean,
+    busy: Boolean = false,
+    onStop: () -> Unit = {},
+    readOnly: Boolean = false,
+    attachedImagePath: String = "",
+    onPickImage: (() -> Unit)? = null,
+    onClearImage: () -> Unit = {},
+) {
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(top = 6.dp, bottom = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(28.dp))
+                .background(Soft)
+                .border(1.dp, Line, RoundedCornerShape(28.dp))
+                .padding(8.dp),
+        ) {
+            if (attachedImagePath.isNotBlank()) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.White)
+                        .padding(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    LocalImageThumbnail(
+                        path = attachedImagePath,
+                        modifier = Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)),
+                    )
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(tr("已附加本地图片", "Local image attached"), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        Text(tr("仅由本机 MiniCPM-V 离线识图", "Processed locally by MiniCPM-V"), fontSize = 10.sp, color = Muted)
+                    }
+                    IconButton(
+                        onClick = onClearImage,
+                        enabled = !busy,
+                        modifier = Modifier.size(30.dp).semantics { contentDescription = tr("移除图片", "Remove image") },
+                    ) {
+                        Glyph("close", Modifier.size(16.dp), Muted)
+                    }
+                }
+            }
+            BasicTextField(
+                value, onChange,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp).heightIn(min = 26.dp, max = 130.dp),
+                enabled = !busy, readOnly = readOnly,
+                textStyle = LocalTextStyle.current.copy(color = Ink, fontSize = 16.sp, lineHeight = 24.sp),
+                cursorBrush = SolidColor(Ink),
+                decorationBox = { inner ->
+                    Box { if (value.isEmpty()) Text(placeholder, color = Muted, fontSize = 16.sp); inner() }
+                },
+            )
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                if (onPickImage != null) {
+                    IconButton(
+                        onClick = onPickImage,
+                        enabled = !busy,
+                        modifier = Modifier.size(38.dp).semantics { contentDescription = tr("选择本地图片", "Pick local image") },
+                    ) {
+                        Glyph("image", Modifier.size(20.dp), color = if (attachedImagePath.isNotBlank()) Green else Ink)
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                Row(
+                    Modifier
+                        .widthIn(max = 210.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = !busy, onClick = onPickModel)
+                        .padding(horizontal = 11.dp, vertical = 8.dp)
+                        .semantics { contentDescription = tr("切换模型", "Switch model") },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(Modifier.size(6.dp).background(if (isLocalModel) Green else Ink, CircleShape))
+                    Text(
+                        modelLabel,
+                        modifier = Modifier.weight(1f, fill = false),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (busy) Muted else Ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Glyph("chevron", Modifier.size(14.dp), Muted)
+                }
+                Spacer(Modifier.width(4.dp))
+                IconButton(
+                    onClick = if (busy) onStop else onSend,
+                    enabled = enabled || busy,
+                    modifier = Modifier.size(40.dp).clip(CircleShape).background(if (enabled || busy) Ink else Color(0xFFDEDEDE))
+                        .semantics { contentDescription = if (busy) tr("停止任务") else tr("发送任务") },
+                ) {
+                    Glyph(if (busy) "stop" else "arrow", color = Color.White)
+                }
+            }
+        }
+        ModeSegmentedBar(mode = activeMode, enabled = !busy, onSelect = onSelectMode)
     }
 }
 

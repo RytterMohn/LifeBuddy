@@ -6,11 +6,13 @@ import android.accessibilityservice.AccessibilityService
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.Build
 import android.net.Uri
 import android.os.SystemClock
+import android.view.Display
 import android.view.Gravity
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -23,7 +25,9 @@ import dev.ondevice.gemma.app.runtime.PhoneController
 import dev.ondevice.gemma.phone.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -183,8 +187,76 @@ class PhoneAccessibilityService : AccessibilityService(), PhoneDriver {
             val savedPath = if (writeScreenFile && !isControl) {
                 runCatching { ScreenDocument.writeToFile(baseSnapshot, java.io.File(cacheDir, "screen_snapshots")).absolutePath }.getOrDefault("")
             } else ""
-            baseSnapshot.copy(screenFilePath = savedPath).also { lastScreen = it }
+            val screenshotPath = if (writeScreenFile && !isControl && PhoneController.localVisionCaptureEnabled) {
+                captureLocalScreenshot(baseSnapshot.id)
+            } else ""
+            baseSnapshot.copy(screenFilePath = savedPath, screenshotPath = screenshotPath).also { lastScreen = it }
         } finally { root.recycle() }
+    }
+
+    private suspend fun captureLocalScreenshot(snapshotId: String): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return ""
+        val rawBitmap: Bitmap = captureScreenshotApi30()
+        if (rawBitmap.width <= 1 || rawBitmap.height <= 1) {
+            rawBitmap.recycle()
+            return ""
+        }
+        return withContext(Dispatchers.IO) {
+            try {
+                val maxDim = 672
+                val scale = minOf(1f, maxDim.toFloat() / maxOf(rawBitmap.width, rawBitmap.height))
+                val target = if (scale < 1f) {
+                    Bitmap.createScaledBitmap(
+                        rawBitmap,
+                        (rawBitmap.width * scale).toInt().coerceAtLeast(1),
+                        (rawBitmap.height * scale).toInt().coerceAtLeast(1),
+                        true,
+                    ).also { rawBitmap.recycle() }
+                } else rawBitmap
+                try {
+                    val dir = java.io.File(cacheDir, "screen_snapshots").apply { mkdirs() }
+                    val safeId = snapshotId.replace(Regex("[^A-Za-z0-9._-]"), "_").take(64)
+                    val out = java.io.File(dir, "shot_$safeId.jpg")
+                    out.outputStream().use { target.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+                    dir.listFiles { f -> f.isFile && f.name.startsWith("shot_") && f.name.endsWith(".jpg") }
+                        ?.sortedByDescending { it.lastModified() }
+                        ?.drop(5)
+                        ?.forEach { it.delete() }
+                    out.absolutePath
+                } finally {
+                    target.recycle()
+                }
+            } catch (_: Exception) {
+                if (!rawBitmap.isRecycled) rawBitmap.recycle()
+                ""
+            }
+        }
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun captureScreenshotApi30(): Bitmap = suspendCancellableCoroutine { cont ->
+        runCatching {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hw = runCatching {
+                            Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                        }.getOrNull()
+                        val sw = runCatching { hw?.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+                        hw?.recycle()
+                        screenshot.hardwareBuffer.close()
+                        if (cont.isActive) cont.resume(sw ?: Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+                    }
+                    override fun onFailure(errorCode: Int) {
+                        if (cont.isActive) cont.resume(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+                    }
+                },
+            )
+        }.onFailure {
+            if (cont.isActive) cont.resume(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+        }
     }
 
     override suspend fun execute(action: PhoneAction, screen: ScreenSnapshot): Boolean = withContext(Dispatchers.Main.immediate) {

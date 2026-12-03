@@ -46,6 +46,7 @@ data class ScreenSnapshot(
     val localTime: String = "",
     val screenFilePath: String = "",
     val truncated: Boolean = false,
+    val screenshotPath: String = "",
 ) {
     fun containsText(value: String): Boolean = value.isNotBlank() &&
         nodes.any { value in it.text || value in it.description || value in it.stateDescription }
