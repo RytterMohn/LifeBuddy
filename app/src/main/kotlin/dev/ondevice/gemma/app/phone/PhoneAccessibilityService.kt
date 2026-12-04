@@ -327,8 +327,18 @@ class PhoneAccessibilityService : AccessibilityService(), PhoneDriver {
 
     override suspend fun awaitChange() {
         val started = SystemClock.elapsedRealtime()
-        delay(250)
-        while (SystemClock.elapsedRealtime() - started < 2500 && SystemClock.elapsedRealtime() - lastChange < 350) delay(100)
+        delay(300)
+        while (SystemClock.elapsedRealtime() - started < 2800) {
+            val root = withContext(Dispatchers.Main.immediate) { appRoot() }
+            val hasContent = try {
+                (root?.childCount ?: 0) > 0
+            } finally {
+                root?.recycle()
+            }
+            val settled = SystemClock.elapsedRealtime() - lastChange >= 350
+            if (hasContent && settled) break
+            delay(120)
+        }
     }
 
     fun showOverlay(run: PhoneRun, action: PhoneAction?, screen: ScreenSnapshot?) {

@@ -253,4 +253,23 @@ class LocalPhonePlannerTest {
         assertEquals("n1", send.inputNodeId)
         assertNull(MessagePolicy.validateSend(send, qqChat, request, emptyList()))
     }
+
+    @Test fun `parseAction grounds native MiniCPM-V POINT coordinates onto clickable accessibility node`() {
+        val boundedScreen = ScreenSnapshot(
+            id = "s-pts", packageName = "com.example", capturedAt = 1L, fingerprint = "fp-pts",
+            nodes = listOf(
+                ScreenNode("n0", clickable = true, bounds = "[0,0,1200,2670]"),
+                ScreenNode("n2", description = "搜索", clickable = true, bounds = "[0,285,1200,465]"),
+                ScreenNode("n4", description = "Rytter, 置顶聊天", clickable = true, bounds = "[0,465,1200,681]"),
+            ),
+        )
+        // Normalized (500, 215) -> (600px, 574px), right inside n4 [0,465,1200,681]
+        val fromStr = LocalPhonePlanner.parseAction("""{"POINT":" 500 215 "}""", boundedScreen)
+        assertEquals(PhoneActionType.TAP, fromStr.type)
+        assertEquals("n4", fromStr.nodeId)
+        assertNull(PhonePolicy.validate(fromStr, boundedScreen, setOf("com.example")))
+
+        val fromArr = LocalPhonePlanner.parseAction("""{"POINT":[500, 140]}""", boundedScreen)
+        assertEquals("n2", fromArr.nodeId)
+    }
 }

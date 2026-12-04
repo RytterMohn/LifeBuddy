@@ -111,10 +111,10 @@ object PhoneController {
             val engine = LocalModelRuntime.acquire(localConfig)
             val useVision = localConfig.operateVision && localConfig.useVision && localConfig.mmprojPath.isNotBlank() && java.io.File(localConfig.mmprojPath).isFile
             localVisionCaptureEnabled = useVision
-            LocalPhonePlanner(
+            val localInner = LocalPhonePlanner(
                 complete = { prompt, images ->
                     val streamed = StringBuilder()
-                    engine.streamVisionCompletion(
+                    val raw = engine.streamVisionCompletion(
                         prompt = prompt,
                         imagePaths = images,
                         options = GenOptions(temperature = 0.0f, topP = 0.9f, maxTokens = 160),
@@ -125,11 +125,24 @@ object PhoneController {
                             }
                         },
                     )
+                    android.util.Log.i("LocalPlanner", "raw(${raw.length}c): ${raw.replace('\n', ' ').take(260)}")
+                    raw
                 },
                 knowledge = taskKnowledge,
                 useVision = useVision,
                 emptyThinkSuffix = ChatMlFormat.modelUsesEmptyThink(localConfig.modelPath),
             )
+            object : PhonePlanner {
+                override val lastMetrics: PhoneRequestMetrics? get() = localInner.lastMetrics
+                override suspend fun next(input: PlannerInput): PhoneAction = try {
+                    localInner.next(input).also { act ->
+                        android.util.Log.i("LocalPlanner", "accepted: ${act.type} pkg=${act.packageName} node=${act.nodeId}")
+                    }
+                } catch (e: PhonePlanningException) {
+                    android.util.Log.w("LocalPlanner", "rejected: ${e.message}")
+                    throw e
+                }
+            }
         } else if (cloud) {
             localVisionCaptureEnabled = false
             val config = settings.read()

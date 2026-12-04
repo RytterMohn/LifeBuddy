@@ -120,6 +120,9 @@ static void invoke_callback(JNIEnv* env, jobject callback, jmethodID onToken, co
 static void reset_sampler(LlamaState* state, jfloat temperature, jfloat topP) {
     if (state->sampler) llama_sampler_free(state->sampler);
     state->sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    if (state->vocab) {
+        llama_sampler_chain_add(state->sampler, llama_sampler_init_penalties(llama_vocab_n_tokens(state->vocab), 64, 1.15f, 0.0f, 0.0f));
+    }
     if (temperature <= 0.0f) {
         llama_sampler_chain_add(state->sampler, llama_sampler_init_greedy());
     } else {

@@ -46,8 +46,8 @@ class LocalPhonePlanner(
     companion object {
         const val MEDIA_MARKER = "<__media__>"
         private const val SELF_APP_LABEL = "LifeBuddy"
-        private const val MAX_DISTILLED_NODES = 65
-        private const val MAX_SKILL_CHARS = 700
+        private const val MAX_DISTILLED_NODES = 32
+        private const val MAX_SKILL_CHARS = 240
 
         val COMPACT_ACTIONS = setOf(
             "OPEN_APP", "TAP", "TYPE", "SCROLL", "BACK", "WAIT",
@@ -58,34 +58,30 @@ class LocalPhonePlanner(
         private val codeFenceRegex = Regex("```(?:json)?\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
         private val semanticIdRegex = Regex("^[a-zA-Z][a-zA-Z0-9_]{3,28}$")
         private val newlineRegex = Regex("\\r\\n|\\r|\\n")
+        private val cloudToolNameRegex = Regex("phone_([a-z_]+)")
 
         private val compactSystemPrompt = """
-你是运行在手机本地的 Android 智能助手，严格按“走一步看一步”闭环操作手机：每次根据当前最新 Screen 仅输出【下一步唯一一个合法 JSON 对象】，禁止输出 Markdown 代码块或任何多余解释文字。
+你是手机本地 Android 助手，走一步看一步操作。每次仅输出【下一步唯一一个 JSON 对象】，不要 Markdown 或解释。
 
-可用 JSON 动作（每次只选一个）：
-- {"action":"OPEN_APP","packageName":"<应用包名>","reason":"<简短原因>"}
-- {"action":"TAP","nodeId":"<nX>","reason":"<简短原因>"}
-- {"action":"TYPE","nodeId":"<nX>","text":"<输入文本>","reason":"<简短原因>"}
-- {"action":"SCROLL","nodeId":"<nX>","direction":"forward|backward","reason":"<简短原因>"}
-- {"action":"BACK","reason":"<简短原因>"}
-- {"action":"WAIT","reason":"<简短原因>"}
-- {"action":"READ_SCREEN","startLine":"<行号>","lineCount":"60","reason":"<简短原因>"}
-- {"action":"FIND_NODES","query":"<关键词>","reason":"<简短原因>"}
-- {"action":"PREPARE_MESSAGE","channel":"app|sms","packageName":"<应用包名>","recipient":"<收件人>","body":"<消息正文>","draftOnly":false,"reason":"<简短原因>"}
-- {"action":"SEND_MESSAGE","nodeId":"<发送按钮id>","recipientNodeId":"<顶部收件人标题id>","inputNodeId":"<输入框id>","reason":"<简短原因>"}
-- {"action":"FINISH","evidence":"<从当前Screen某节点原样复制的可见文字>","reason":"<简短原因>"}
-- {"action":"ASK_USER","reason":"<需要用户补充的信息或接管原因>"}
+动作格式：
+{"action":"OPEN_APP","packageName":"<包名>","reason":"<原因>"}
+{"action":"TAP","nodeId":"<nX>","reason":"<原因>"}
+{"action":"TYPE","nodeId":"<nX>","text":"<文本>","reason":"<原因>"}
+{"action":"SCROLL","nodeId":"<nX>","direction":"forward|backward","reason":"<原因>"}
+{"action":"BACK","reason":"<原因>"}
+{"action":"WAIT","reason":"<原因>"}
+{"action":"READ_SCREEN","startLine":"1","lineCount":"60","reason":"<原因>"}
+{"action":"FIND_NODES","query":"<词>","reason":"<原因>"}
+{"action":"PREPARE_MESSAGE","channel":"app","packageName":"<包名>","recipient":"<收件人>","body":"<正文>","draftOnly":false,"reason":"<原因>"}
+{"action":"SEND_MESSAGE","nodeId":"<发送按钮id>","recipientNodeId":"<标题id>","inputNodeId":"<输入框id>","reason":"<原因>"}
+{"action":"FINISH","evidence":"<Screen可见文字>","reason":"<原因>"}
+{"action":"ASK_USER","reason":"<追问或接管原因>"}
 
-通用操作原则：
-1. packageName 必须取自 AllowedApps（绝不编造或错选其他应用），nodeId 必须取自当前 Screen。若文字节点带有 ->nY，直接点击可点击父节点 nY。
-2. 缺信息必追问：若用户目标缺少必要内容（如只说“给某人发消息”但未给出具体发送正文，且 UserFollowUp 为空），严禁编造正文，必须立即输出 ASK_USER 向用户询问；若 UserFollowUp 已补充，请结合原目标与补充信息继续。
-3. 发消息通用流：
-   - 尚无 MessagePrepared 且收件人与正文均已明确时，第一步先调用 PREPARE_MESSAGE（仅草稿设 draftOnly=true，发送设 draftOnly=false）；
-   - 已有 MessagePrepared 且当前应用不是目标 packageName 时，先调用 OPEN_APP；
-   - 进入目标应用后观察最新 Screen：若当前停留在其他人的聊天页（顶部 hdr 标题不是目标对象且有底部 edit 输入框），先 BACK 或点击返回按钮回到会话列表；在列表中区分顶栏个人状态与下方联系人会话行，未见目标联系人可点击搜索或滚动查找；
-   - 进入正确联系人聊天页（顶部 hdr 标题匹配目标对象）后，用 TYPE 向 edit 框输入正文；核对 edit 框已显示正文后，必须调用 SEND_MESSAGE（严禁用 TAP 点击发送按钮）。
-4. 若外部应用 Screen 为空（nodes=0），可先 WAIT 等待加载；连续空白、应用锁、密码/验证码、支付确认或重名无法区分时使用 ASK_USER。
-5. 仅在当前 Screen 亲眼看到可核对的完成证据时输出 FINISH，evidence 必须从当前 Screen 某节点原样复制。
+规则：
+1. packageName 取自 AllowedApps，nodeId 取自 Screen；带 ->nY 时点 nY。
+2. 缺关键内容（如只说发消息未给正文且无 UserFollowUp）严禁编造，必须输出 ASK_USER。
+3. 发消息：无 MessagePrepared 时第一步先 PREPARE_MESSAGE；已有后若未在目标应用先 OPEN_APP；停在他人聊天先 BACK 退回列表；区分顶栏个人状态与下方联系人会话行；进目标聊天后 TYPE 正文，再用 SEND_MESSAGE 发送（禁用 TAP 点发送）。
+4. 外部应用 nodes=0 可 WAIT；遇应用锁、密码、支付或重名用 ASK_USER；亲眼见到结果才 FINISH。
         """.trimIndent()
 
         /** Short follow-ups like "再来一次" inherit the prior turn; clarification replies come from followUps. */
@@ -126,7 +122,12 @@ class LocalPhonePlanner(
                 .append(" | nodes=").append(screen.nodes.size)
             if (screen.truncated) append(" | truncated=true")
             if (screen.nodes.isEmpty() && screen.notice.isNotBlank()) {
-                append("\nnotice=").append(screen.notice)
+                val cleanNotice = if (screen.notice.contains("Agent 控制页")) {
+                    "当前在助手主页，请直接开始任务第一步。"
+                } else {
+                    screen.notice
+                }
+                append("\nnotice=").append(cleanNotice)
             }
             if (screen.nodes.isEmpty()) return@buildString
 
@@ -187,13 +188,13 @@ class LocalPhonePlanner(
                 if (ridSuffix.isNotBlank() && semanticIdRegex.matches(ridSuffix)) {
                     append(" id=").append(ridSuffix)
                 }
-                if (ownText.isNotEmpty()) append(" text=\"").append(ownText.take(120)).append('"')
-                if (ownDesc.isNotEmpty() && ownDesc != ownText) append(" desc=\"").append(ownDesc.take(160)).append('"')
-                if (ownHint.isNotEmpty()) append(" hint=\"").append(ownHint.take(80)).append('"')
-                if (ownState.isNotEmpty()) append(" state=\"").append(ownState.take(60)).append('"')
+                if (ownText.isNotEmpty()) append(" text=\"").append(ownText.take(60)).append('"')
+                if (ownDesc.isNotEmpty() && ownDesc != ownText) append(" desc=\"").append(ownDesc.take(60)).append('"')
+                if (ownHint.isNotEmpty()) append(" hint=\"").append(ownHint.take(40)).append('"')
+                if (ownState.isNotEmpty()) append(" state=\"").append(ownState.take(40)).append('"')
                 // On dense screens, surface absorbed child labels directly on unlabeled clickable parents
                 if (node.clickable && !hasOwnLabel && denseScreen && childLabels.isNotEmpty()) {
-                    val merged = childLabels.joinToString(" | ").take(120)
+                    val merged = childLabels.joinToString(" | ").take(60)
                     append(" label=\"").append(merged).append('"')
                 }
             }
@@ -224,8 +225,9 @@ class LocalPhonePlanner(
             } else {
                 candidateApps.entries.take(8).joinToString(", ") { (pkg, name) -> "$name=$pkg" }
             }
-            val knowledgeCtx = knowledge.context(input)
-            val skillGuide = knowledgeCtx.text.trim().take(MAX_SKILL_CHARS)
+            val knowledgeCtx = if (input.screen.nodes.isNotEmpty()) knowledge.context(input) else PhoneKnowledgeContext(emptyMap(), "", emptyList())
+            val skillGuide = cloudToolNameRegex.replace(knowledgeCtx.text.trim()) { m -> m.groupValues[1].uppercase() }
+                .take(MAX_SKILL_CHARS)
             val recentSteps = input.steps.takeLast(5).joinToString("\n") { step ->
                 val target = step.action.packageName.ifBlank { step.action.nodeId }.ifBlank { step.action.query }
                 "#${step.number} ${step.action.type.name}${if (target.isNotBlank()) "($target)" else ""}: ${step.observation.take(120)}"
@@ -259,7 +261,8 @@ class LocalPhonePlanner(
                 }
                 if (includeImageMarker) appendLine(MEDIA_MARKER)
                 appendLine("Screen:")
-                append(screenText)
+                appendLine(screenText)
+                append("请只输出下一步唯一 JSON（含 \"action\" 字段，例如 {\"action\":\"TAP\",\"nodeId\":\"nX\",\"reason\":\"...\"}）：")
             }
             return buildString {
                 append("<|im_start|>system\n")
@@ -351,19 +354,32 @@ class LocalPhonePlanner(
             val rootObj = runCatching { Json.parseToJsonElement(jsonSlice).jsonObject }.getOrElse {
                 throw PhonePlanningException("本地模型 JSON 格式无效，请输出完整单步 JSON 动作")
             }
-            val obj = (rootObj["action"] as? JsonObject)
-                ?: (rootObj["arguments"] as? JsonObject)?.let { args ->
-                    buildJsonObject {
-                        rootObj.forEach { (k, v) -> if (k != "arguments") put(k, v) }
-                        args.forEach { (k, v) -> if (k !in rootObj) put(k, v) }
-                    }
-                }
-                ?: rootObj
-            val rawType = listOf("action", "type", "name", "tool", "op", "command")
+            val obj = unwrapActionObject(rootObj)
+            val rawType = listOf("action", "type", "name", "tool", "function", "op", "command")
                 .firstNotNullOfOrNull { k -> (obj[k] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } }
                 .orEmpty()
                 .uppercase()
                 .removePrefix("PHONE_")
+                .replace('-', '_')
+                .replace(' ', '_')
+            // Native OpenBMB MiniCPM-V / AgentCPM-GUI fallback: {"POINT": "x y"} / {"POINT": [x, y]} / {"PRESS": "BACK"}
+            if (rawType.isEmpty() || rawType == "POINT") {
+                val pointEl = obj["POINT"] ?: obj["point"]
+                if (pointEl != null) {
+                    val grounded = groundPointToClickableNode(pointEl, screen)
+                        ?: throw PhonePlanningException("坐标未能映射到当前页面的可点击控件，请直接输出 {\"action\":\"TAP\",\"nodeId\":\"nX\",\"reason\":\"...\"} 并使用 Screen 中的真实 nodeId。")
+                    return PhoneAction(
+                        snapshotId = screen.id,
+                        type = PhoneActionType.TAP,
+                        reason = (obj["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty().ifBlank { "按模型定位点击 ${grounded.id}" },
+                        nodeId = grounded.id,
+                    )
+                }
+                val pressVal = ((obj["PRESS"] ?: obj["press"]) as? JsonPrimitive)?.contentOrNull?.trim()?.uppercase()
+                if (pressVal == "BACK") {
+                    return PhoneAction(snapshotId = screen.id, type = PhoneActionType.BACK, reason = "返回上一页")
+                }
+            }
             val reason = (obj["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 .ifBlank { "执行 $rawType" }
 
@@ -483,6 +499,83 @@ class LocalPhonePlanner(
                     "不支持的本地动作 \"$rawType\"（原始输出：${cleaned.take(120)}），请仅使用 OPEN_APP/TAP/TYPE/SCROLL/BACK/WAIT/READ_SCREEN/FIND_NODES/PREPARE_MESSAGE/SEND_MESSAGE/FINISH/ASK_USER",
                 )
             }
+        }
+
+        private fun unwrapActionObject(rootObj: JsonObject): JsonObject {
+            // Single-key wrapper like {"PREPARE_MESSAGE": {"packageName": ...}}
+            if (rootObj.size == 1) {
+                val (singleKey, singleVal) = rootObj.entries.single()
+                if (singleVal is JsonObject) {
+                    val normalizedKey = singleKey.trim().uppercase().removePrefix("PHONE_")
+                    if (normalizedKey in COMPACT_ACTIONS) {
+                        return buildJsonObject {
+                            put("action", JsonPrimitive(normalizedKey))
+                            singleVal.forEach { (k, v) -> if (k != "action") put(k, v) }
+                        }
+                    }
+                    if (singleKey in setOf("action", "function", "tool_call", "call")) {
+                        return unwrapActionObject(singleVal)
+                    }
+                }
+            }
+            val nestedKey = listOf("arguments", "parameters", "params", "args", "payload", "input")
+                .firstOrNull { rootObj[it] is JsonObject }
+            if (nestedKey != null) {
+                val nested = rootObj[nestedKey] as JsonObject
+                return buildJsonObject {
+                    rootObj.forEach { (k, v) -> if (k != nestedKey) put(k, v) }
+                    nested.forEach { (k, v) -> if (k !in rootObj) put(k, v) }
+                }
+            }
+            return (rootObj["action"] as? JsonObject) ?: (rootObj["function"] as? JsonObject) ?: rootObj
+        }
+
+        private val boundsRegex = Regex("\\[\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*,\\s*(-?\\d+)\\s*]")
+        private val numberRegex = Regex("\\d+(?:\\.\\d+)?")
+
+        private fun parseBounds(bounds: String): IntArray? {
+            val m = boundsRegex.find(bounds) ?: return null
+            val l = m.groupValues[1].toIntOrNull() ?: return null
+            val t = m.groupValues[2].toIntOrNull() ?: return null
+            val r = m.groupValues[3].toIntOrNull() ?: return null
+            val b = m.groupValues[4].toIntOrNull() ?: return null
+            return if (r > l && b > t) intArrayOf(l, t, r, b) else null
+        }
+
+        /** Grounds OpenBMB MiniCPM-V normalized [0..1000] POINT coordinates onto the smallest matching clickable node. */
+        internal fun groundPointToClickableNode(pointEl: JsonElement, screen: ScreenSnapshot): ScreenNode? {
+            val nums = when (pointEl) {
+                is JsonArray -> pointEl.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.toDoubleOrNull() }
+                is JsonPrimitive -> numberRegex.findAll(pointEl.contentOrNull.orEmpty()).mapNotNull { it.value.toDoubleOrNull() }.toList()
+                else -> emptyList()
+            }
+            if (nums.size < 2) return null
+            val parsedAll = screen.nodes.mapNotNull { n -> parseBounds(n.bounds)?.let { n to it } }
+            if (parsedAll.isEmpty()) return null
+            val screenW = parsedAll.maxOf { it.second[2] }.coerceAtLeast(1)
+            val screenH = parsedAll.maxOf { it.second[3] }.coerceAtLeast(1)
+            val rawX = nums[0]
+            val rawY = nums[1]
+            val px = if (rawX <= 1000.0 && rawY <= 1000.0) (rawX / 1000.0 * screenW).toInt() else rawX.toInt()
+            val py = if (rawX <= 1000.0 && rawY <= 1000.0) (rawY / 1000.0 * screenH).toInt() else rawY.toInt()
+
+            val clickableLabeled = parsedAll.filter { (n, _) -> n.clickable && MessagePolicy.hasVisibleLabel(n, screen) }
+            val containing = clickableLabeled.filter { (_, b) -> px in b[0]..b[2] && py in b[1]..b[3] }
+            if (containing.isNotEmpty()) {
+                return containing.minByOrNull { (_, b) -> (b[2] - b[0]).toLong() * (b[3] - b[1]).toLong() }?.first
+            }
+            val maxDistSq = (maxOf(screenW, screenH) * 0.12).let { it * it }
+            return clickableLabeled
+                .map { (n, b) ->
+                    val cx = (b[0] + b[2]) / 2.0
+                    val cy = (b[1] + b[3]) / 2.0
+                    val dx = px - cx
+                    val dy = py - cy
+                    n to (dx * dx + dy * dy)
+                }
+                .filter { it.second <= maxDistSq }
+                .minByOrNull { it.second }
+                ?.first
         }
 
         private fun resolveClickableNodeId(nodeId: String, screen: ScreenSnapshot): String {
