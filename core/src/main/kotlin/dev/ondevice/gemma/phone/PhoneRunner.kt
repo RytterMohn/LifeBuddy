@@ -95,6 +95,7 @@ class PhoneRunner(
         publish(run)
         if (settleBeforePlanning) driver.awaitChange()
         var cachedSnapshot: ScreenSnapshot? = null
+        var consecutiveReplans = 0
         repeat((maxSteps - priorSteps).coerceAtLeast(0)) { turn ->
             val index = priorSteps + turn
             currentCoroutineContext().ensureActive()
@@ -113,7 +114,8 @@ class PhoneRunner(
             val action = try { planner.next(PlannerInput(run.goal, before, apps, run.steps, feedback, run.messageRequest, run.followUps, run.previousTurns)) }
             catch (error: PhonePlanningException) {
                 currentCoroutineContext().ensureActive()
-                if (run.replans >= 2) { update(RunStatus.PAUSED, "模型格式连续无效，已停止规划"); return }
+                if (consecutiveReplans >= 2 || run.replans >= 10) { update(RunStatus.PAUSED, "模型格式连续无效，已停止规划"); return }
+                consecutiveReplans++
                 run = run.copy(replans = run.replans + 1)
                 feedback = error.message ?: "请返回完整的单步工具调用"
                 update(RunStatus.RUNNING, "动作格式无效，正在重新观察与规划")
@@ -130,8 +132,9 @@ class PhoneRunner(
                     skillFailure=action.type in setOf(PhoneActionType.TAP, PhoneActionType.TYPE, PhoneActionType.LONG_PRESS, PhoneActionType.SUBMIT_SEARCH)+SystemPhoneActions.controls && before.nodes.none { it.id==action.nodeId }))
                 val sendNode = before.nodes.find { it.id == action.nodeId }
                 if (action.type == PhoneActionType.TAP && sendNode != null && MessagePolicy.isSendControl(sendNode, before) &&
-                    run.messageRequest?.draftOnly != true && !MessagePolicy.sendAttempted(run.steps) && run.replans < 2) {
+                    run.messageRequest?.draftOnly != true && !MessagePolicy.sendAttempted(run.steps) && consecutiveReplans < 2 && run.replans < 10) {
                     // No click occurred. Repair a tool-selection mistake within the existing retry budget.
+                    consecutiveReplans++
                     run = run.copy(replans = run.replans + 1)
                     feedback = if (run.messageRequest == null)
                         "发送按钮尚未点击。必须先调用 phone_prepare_message 从用户原话整理应用、收件人与正文；然后调用 phone_send_message，不能用 phone_tap 发送。无需向用户再次索要发送许可。"
@@ -212,6 +215,7 @@ class PhoneRunner(
                 return@repeat
             }
             if (action.type == PhoneActionType.PREPARE_MESSAGE) {
+                consecutiveReplans = 0
                 run = run.copy(messageRequest = action.messageRequest(), steps = run.steps.dropLast(1) + run.steps.last().copy(
                     dispatched = true, observation = "已整理消息对象与原文；尚未操作应用或发送。发送任务将核对页面后直接发送，草稿任务不发送。"))
                 executed += signature
@@ -283,10 +287,11 @@ class PhoneRunner(
                 (fresh.fingerprint != before.fingerprint && (confirmEveryAction || !PhonePolicy.canSafelyRebind(action, before, fresh, run.messageRequest)))
             if (screenChanged) {
                 run = run.copy(steps = run.steps.dropLast(1) + run.steps.last().copy(observation = "页面已变化；旧动作未执行"))
-                if (fresh.packageName !in apps || run.replans >= 2) {
+                if (fresh.packageName !in apps || consecutiveReplans >= 2 || run.replans >= 10) {
                     update(RunStatus.PAUSED, "页面已变化且无法稳定规划；旧动作未执行，请检查页面")
                     return
                 }
+                consecutiveReplans++
                 run = run.copy(replans = run.replans + 1)
                 feedback = "规划期间页面变化，旧动作未执行。请依据新快照重新规划。" + if (confirmEveryAction) "新动作仍须重新确认。" else ""
                 update(RunStatus.RUNNING, "页面已变化，正在重新观察与规划")
@@ -326,6 +331,7 @@ class PhoneRunner(
             currentCoroutineContext().ensureActive()
             val settleStarted = System.nanoTime()
             if (accepted) {
+                consecutiveReplans = 0
                 executed += signature
                 if(action.type in navigationActions) navigationCounts[signature]=(navigationCounts[signature] ?: 0)+1
                 else if(action.type in PhonePolicy.deviceActions) navigationCounts.clear()

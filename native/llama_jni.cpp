@@ -48,6 +48,7 @@ struct LlamaState {
     bool model_on_gpu = false;
     bool vision_on_gpu = false;
     std::string gpu_name;
+    std::vector<llama_token> kv_tokens;
     std::atomic<bool> cancelled{false};
 };
 
@@ -134,7 +135,8 @@ static jstring run_decode_loop(
     llama_pos n_past,
     jint maxTokens,
     jobject callback,
-    jmethodID onToken) {
+    jmethodID onToken,
+    bool track_kv) {
     std::string full_text;
     std::string cached;
     char piece_buf[512];
@@ -157,7 +159,11 @@ static jstring run_decode_loop(
         batch_add(state->batch, id, n_past++, /*logits*/ true);
         if (llama_decode(state->ctx, state->batch) != 0) {
             LOGE("llama_decode failed on generated token");
+            state->kv_tokens.clear();
             break;
+        }
+        if (track_kv) {
+            state->kv_tokens.push_back(id);
         }
 
         const int32_t len = llama_token_to_piece(
@@ -360,15 +366,12 @@ Java_dev_ondevice_gemma_llm_NativeLlama_llamaGenerate(
     const int32_t n_tokens = llama_tokenize(
         state->vocab, prompt.c_str(), (int32_t)prompt.size(),
         tokens.data(), (int32_t)tokens.size(), /*add_special*/ true, /*parse_special*/ true);
-    if (n_tokens < 0) { LOGE("tokenize failed"); return env->NewStringUTF(""); }
+    if (n_tokens <= 0) { LOGE("tokenize failed"); return env->NewStringUTF(""); }
     tokens.resize(n_tokens);
-    LOGI("prompt tokens: %d", n_tokens);
 
     jmethodID onToken = resolve_on_token(env, callback);
     if (!onToken) { LOGE("onToken method not found"); return env->NewStringUTF(""); }
 
-    llama_memory_clear(llama_get_memory(state->ctx), false);
-    llama_pos n_past = 0;
     const int32_t n_ctx = llama_n_ctx(state->ctx);
     if (maxTokens < 1 || n_tokens + maxTokens > n_ctx) {
         jclass error = env->FindClass("java/lang/IllegalArgumentException");
@@ -376,7 +379,27 @@ Java_dev_ondevice_gemma_llm_NativeLlama_llamaGenerate(
         return nullptr;
     }
 
-    for (int32_t i = 0; i < n_tokens; i += BATCH_SIZE) {
+    int32_t n_keep = 0;
+    const int32_t max_keep = std::min((int32_t)state->kv_tokens.size(), n_tokens - 1);
+    while (n_keep < max_keep && state->kv_tokens[n_keep] == tokens[n_keep]) {
+        ++n_keep;
+    }
+    if (n_keep > 0) {
+        if (!llama_memory_seq_rm(llama_get_memory(state->ctx), 0, n_keep, -1)) {
+            n_keep = 0;
+            llama_memory_clear(llama_get_memory(state->ctx), false);
+            state->kv_tokens.clear();
+        } else {
+            state->kv_tokens.resize(n_keep);
+        }
+    } else {
+        llama_memory_clear(llama_get_memory(state->ctx), false);
+        state->kv_tokens.clear();
+    }
+
+    llama_pos n_past = n_keep;
+    const auto t_prefill_start = std::chrono::steady_clock::now();
+    for (int32_t i = n_keep; i < n_tokens; i += BATCH_SIZE) {
         if (state->cancelled.load()) return env->NewStringUTF("");
         const int32_t chunk = std::min(BATCH_SIZE, n_tokens - i);
         batch_clear(state->batch);
@@ -386,11 +409,20 @@ Java_dev_ondevice_gemma_llm_NativeLlama_llamaGenerate(
         }
         if (llama_decode(state->ctx, state->batch) != 0) {
             LOGE("llama_decode failed on prompt chunk");
+            llama_memory_clear(llama_get_memory(state->ctx), false);
+            state->kv_tokens.clear();
             return env->NewStringUTF("");
         }
+        for (int32_t j = 0; j < chunk; ++j) {
+            state->kv_tokens.push_back(tokens[i + j]);
+        }
     }
+    const auto prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t_prefill_start).count();
+    LOGI("prompt tokens: %d (kv_reused=%d, eval=%d, prefill=%lldms)",
+         n_tokens, n_keep, n_tokens - n_keep, (long long)prefill_ms);
 
-    return run_decode_loop(env, state, n_past, maxTokens, callback, onToken);
+    return run_decode_loop(env, state, n_past, maxTokens, callback, onToken, /*track_kv*/ true);
 }
 
 JNIEXPORT jstring JNICALL
@@ -458,6 +490,7 @@ Java_dev_ondevice_gemma_llm_NativeLlama_llamaGenerateVision(
     }
 
     llama_memory_clear(llama_get_memory(state->ctx), false);
+    state->kv_tokens.clear();
     llama_pos n_past = 0;
     const auto t_eval_start = std::chrono::steady_clock::now();
     int32_t eval_res = -1;
@@ -484,7 +517,7 @@ Java_dev_ondevice_gemma_llm_NativeLlama_llamaGenerateVision(
         return env->NewStringUTF("");
     }
 
-    return run_decode_loop(env, state, n_past, maxTokens, callback, onToken);
+    return run_decode_loop(env, state, n_past, maxTokens, callback, onToken, /*track_kv*/ false);
 }
 
 JNIEXPORT void JNICALL

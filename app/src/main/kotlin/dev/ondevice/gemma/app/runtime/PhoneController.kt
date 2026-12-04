@@ -94,7 +94,7 @@ object PhoneController {
         val localConfig = settings.discoverLocalModel()
         val useLocalModel = cloud && activeModel.source == ModelSource.LOCAL
         val extensions = if (cloud && !useLocalModel) ExtensionStore.get(context).session(allowTools = true) else null
-        val learning = if (cloud && !useLocalModel && learnFromTask && settings.learningEnabled()) LearningStore.get(context) else null
+        val learning = if (cloud && learnFromTask && settings.learningEnabled()) LearningStore.get(context) else null
         val skillStore = if (learning != null) autoSkillStore ?: AutoSkillStore.get(context) else null
         activeSkillStore = skillStore
         val taskKnowledge = knowledge ?: PhoneKnowledge(if (skillStore == null) AppSkillLibrary.bundled else runCatching {
@@ -113,10 +113,17 @@ object PhoneController {
             localVisionCaptureEnabled = useVision
             LocalPhonePlanner(
                 complete = { prompt, images ->
+                    val streamed = StringBuilder()
                     engine.streamVisionCompletion(
                         prompt = prompt,
                         imagePaths = images,
-                        options = GenOptions(temperature = 0.1f, topP = 0.9f, maxTokens = 256),
+                        options = GenOptions(temperature = 0.0f, topP = 0.9f, maxTokens = 160),
+                        onToken = { piece ->
+                            streamed.append(piece)
+                            if (LocalPhonePlanner.hasCompleteJsonAction(streamed.toString())) {
+                                engine.cancel()
+                            }
+                        },
                     )
                 },
                 knowledge = taskKnowledge,
